@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Muse task inbox: general task queue for the two Muse instances.
+"""Muse task inbox: general task queue for the three Muse instances.
 
 Lives on oracle-v2ray in ~/.agent-autoloop/work/muse-inbox/. Tasks arrive
 as hub events muse.task.<assignee> (source=muse) and are enqueued by the
@@ -15,20 +15,21 @@ tests), flock on the sibling .lock, atomic replace, mode 600.
 Commands (JSON out, except enqueue-from-context which prints a hub
 receipt):
   enqueue-from-context
-  enqueue --assignee muse-outlook|colleague-muse|any --title T
+  enqueue --assignee muse-outlook|colleague-muse|muse-noripchan4|any --title T
           [--detail D] [--created-by X] [--id ID]
-  claim-next --assignee muse-outlook|colleague-muse [--ttl 7200]
+  claim-next --assignee muse-outlook|colleague-muse|muse-noripchan4 [--ttl 7200]
   peek --assignee X          (dry-run: what claim-next would take)
   complete --id ID --assignee X --status done|needs-decision|failed
-           [--outcome TEXT]
+           [--outcome TEXT] [--option TEXT ...] [--recommend N]
   status --id ID
-  list [--status pending|claimed|done|needs-decision|failed]
+  list [--status pending|claimed|done|needs-decision|decided|failed]
 """
 import argparse, fcntl, json, os, secrets, sys, time, urllib.request
 from pathlib import Path
 
-ASSIGNEES = {"muse-outlook", "colleague-muse"}
-LABELS = {"muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse",
+ASSIGNEES = {"muse-outlook", "colleague-muse", "muse-noripchan4"}
+LABELS = {"muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse（Noripchan）",
+          "muse-noripchan4": "第三台 Muse（noripchan4）",
           "any": "任一 Muse"}
 DEFAULT_TTL = 7200
 MAX_DETAIL = 20000
@@ -196,25 +197,137 @@ def cmd_peek(args):
                           ("id", "title", "assignee", "created_by")}})
 
 
+def clean_decision_options(options, recommend=None):
+    """Validate the 2-5 options a hub ask card can carry."""
+    cleaned = [str(option).strip()[:200] for option in (options or [])
+               if str(option).strip()]
+    if not cleaned:
+        if recommend is not None:
+            return None, None, "没有决断选项时不能指定 recommend"
+        return [], None, None
+    if len(cleaned) < 2 or len(cleaned) > 5 or len(set(cleaned)) != len(cleaned):
+        return None, None, "决断选项要有 2 到 5 个不重复的选项"
+    if recommend is not None and not 0 <= recommend < len(cleaned):
+        return None, None, "recommend 必须是决断选项的序号"
+    return cleaned, recommend, None
+
+
+def decision_options_for(payload):
+    options, recommend, error = clean_decision_options(
+        payload.get("decision_options"), payload.get("decision_recommend"))
+    if options and not error:
+        return options, recommend
+    if (payload.get("claimed_by") or payload.get("assignee")) == "muse-outlook":
+        return ["继续处理", "先不处理", "改派其他 Muse 处理"], 0
+    return ["按结果中的建议继续", "先不处理", "交给 muse-outlook 处理"], 2
+
+
+def decision_ask(payload, title):
+    """Build a real hub ask card; notice cards have no decision buttons."""
+    options, recommend = decision_options_for(payload)
+    task_id = str(payload.get("id") or "")
+    who = LABELS.get(payload.get("claimed_by") or payload.get("assignee"), "")
+    outcome = str(payload.get("outcome") or "执行者需要你决定下一步。")
+    text = f"{outcome}\n\n执行者：{who}\n任务：{task_id}"[:4000]
+    about = json.dumps({
+        "task_id": task_id,
+        "title": title[:200],
+        "assignee": payload.get("assignee"),
+        "claimed_by": payload.get("claimed_by"),
+        "outcome": outcome[:1800],
+        "options": options,
+    }, ensure_ascii=False)[:4000]
+    ask = {
+        "title": f"需你决断：{title}"[:200],
+        "text": text,
+        "options": options,
+        "about": about,
+        "key": f"muse-decision-{task_id}-{payload.get('updated_at', '')}"[:100],
+    }
+    if recommend is not None:
+        ask["recommend"] = recommend
+    return ask
+
+
+def route_decision_answer(answer):
+    """Route a clicked ask-card answer back to the worker as a follow-up."""
+    card = answer.get("card")
+    options = answer.get("options") or []
+    choice = answer.get("choice")
+    if answer.get("text"):
+        decision = str(answer["text"])
+    elif isinstance(choice, int) and 0 <= choice < len(options):
+        decision = str(options[choice])
+    else:
+        decision = "未记录具体选项"
+    try:
+        about = json.loads(answer.get("about") or "")
+        if not isinstance(about, dict):
+            about = {}
+    except Exception:
+        about = {}
+    task_id = str(about.get("task_id") or "")
+    title = str(about.get("title") or answer.get("title") or "未命名任务")
+    assignee = about.get("claimed_by")
+    if assignee not in ASSIGNEES:
+        assignee = about.get("assignee")
+    if assignee not in ASSIGNEES:
+        assignee = "muse-outlook"
+    followup_id = f"mt-decision-{card}" if card else f"mt-decision-{task_id or 'unknown'}"
+    detail = (
+        f"用户已在中台决断卡 #{card} 作出决定：{decision}\n\n"
+        f"原任务：{title}（{task_id}）\n"
+        f"原结果：{about.get('outcome', '')}\n\n"
+        "请按这个决定继续处理；不要重做已经完成的部分。"
+        "若决定是先不处理，只核对无需动作后 complete done。"
+        "若决定涉及删数据、停服、发邮件、花钱或改生产配置，仍按原授权边界先确认。"
+    )[:MAX_DETAIL]
+    now = int(time.time())
+    with LockedStore() as store:
+        followup, _created = enqueue_task(
+            store, followup_id, assignee, f"决断后续：{title}"[:200], detail,
+            f"hub-decision-card-{card}")
+        original = store.data["tasks"].get(task_id)
+        if original:
+            original.update({
+                "status": "decided",
+                "decision_choice": decision,
+                "decision_card": card,
+                "decision_at": now,
+                "followup_id": followup["id"],
+                "updated_at": now,
+            })
+        store.save()
+    return f"决断已派回{LABELS[assignee]}：{title}，选择「{decision}」"[:400]
+
+
 def notify_hub(task):
-    """Best-effort completion event to the hub so a fyi card pushes to
-    Telegram + Bark + Slack. Runs on oracle-v2ray; reads the local source
-    key from hub config server-side, never prints it. Skipped in tests
-    (MUSE_INBOX_FILE override) and never fails the complete."""
+    """Best-effort hub event for a completed task.
+
+    Done/failed use the tell=always completion rule (fyi notice).
+    Needs-decision uses a separate tell=needed rule so the notify agent can
+    emit a real ask card with buttons instead of another closed notice.
+    Runs on oracle-v2ray; reads the local source key server-side, never
+    prints it. Skipped in tests and never fails the complete."""
     if os.environ.get("MUSE_INBOX_FILE") or os.environ.get("MUSE_INBOX_NO_NOTIFY"):
         return False
     try:
         cfg = json.loads((Path.home() / ".agent-autoloop/config.json").read_text())
         key = cfg["source"]["key"]
+        decision = task["status"] == "needs-decision"
         body = {"id": f"{task['id']}:completed:{task['status']}:{task['updated_at']}",
-                "type": "muse.task.completed",
-                "subject": f"muse-task-{task['assignee']}",
+                "type": "muse.task.decision-needed" if decision else "muse.task.completed",
+                "subject": (f"muse-task-{task['assignee']}-{task['id']}" if decision
+                            else f"muse-task-{task['assignee']}"),
                 "summary": task["title"][:200],
                 "detail": json.dumps(
                     {"id": task["id"], "title": task["title"],
                      "status": task["status"], "assignee": task["assignee"],
                      "claimed_by": task["claimed_by"],
-                     "outcome": task["outcome"]}, ensure_ascii=False)}
+                     "outcome": task["outcome"],
+                     "decision_options": task.get("decision_options") or [],
+                     "decision_recommend": task.get("decision_recommend"),
+                     "updated_at": task["updated_at"]}, ensure_ascii=False)}
         req = urllib.request.Request(
             "http://127.0.0.1:3350/v1/events",
             data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
@@ -227,6 +340,14 @@ def notify_hub(task):
 
 
 def cmd_complete(args):
+    options, recommend, error = clean_decision_options(
+        getattr(args, "option", []), getattr(args, "recommend", None))
+    if error:
+        return emit({"ok": False, "reason": "bad-decision-options",
+                     "error": error}, 2)
+    if args.status != "needs-decision" and options:
+        return emit({"ok": False, "reason": "bad-decision-options",
+                     "error": "只有 needs-decision 才能带决断选项"}, 2)
     now = int(time.time())
     with LockedStore() as s:
         task = s.data["tasks"].get(args.id)
@@ -236,7 +357,9 @@ def cmd_complete(args):
             return emit({"ok": False, "reason": "not-owner", "id": args.id,
                          "owner": task.get("claimed_by")}, 3)
         task.update({"status": args.status, "claimed_by": args.assignee,
-                     "updated_at": now, "outcome": (args.outcome or "")[:2000]})
+                     "updated_at": now, "outcome": (args.outcome or "")[:2000],
+                     "decision_options": options,
+                     "decision_recommend": recommend})
         s.save()
         task = dict(task)
     notified = notify_hub(task)
@@ -244,30 +367,47 @@ def cmd_complete(args):
 
 
 def cmd_notify_from_context(args):
-    """Hub agent entry for muse.task.completed: emit an fyi notice card
-    (born closed, delivered to Telegram/Bark/Slack within 24h)."""
+    """Hub agent entry for completion and decision events.
+
+    Done/failed summaries become fyi cards through the tell=always rule.
+    Needs-decision events emit ask receipts (real decision cards with
+    buttons). Answers to those cards are routed back into the inbox as
+    follow-up tasks for the original worker."""
     try:
         ctx = json.loads(Path(os.environ["AGENT_AUTOLOOP_CONTEXT"]).read_text())
         events = ctx.get("events", [])
+        answers = ctx.get("answers", [])
     except Exception as e:
         print(f"没跑成：读不到事件上下文 {e}")
         return 0
-    # Rule tell=always turns this summary into an fyi card pushed to
-    # Telegram+Bark+Slack; receipt notices cannot carry fyi.
     labels = {"done": "已完成", "needs-decision": "需你决断", "failed": "失败"}
-    summaries = []
+    summaries, asks = [], []
+    for answer in answers:
+        summaries.append(route_decision_answer(answer))
     for ev in events:
         try:
-            p = json.loads(ev.get("detail", ""))
+            payload = json.loads(ev.get("detail", ""))
+            if not isinstance(payload, dict):
+                payload = {}
         except Exception:
-            p = {}
-        status = p.get("status", "done")
-        title = p.get("title") or ev.get("summary", "")
-        who = LABELS.get(p.get("claimed_by") or p.get("assignee"), "")
-        summaries.append(
-            f"Muse 任务{labels.get(status, status)}：{title}"
-            f"（{who}，{p.get('id', '')}）结果：{p.get('outcome', '')}"[:400])
-    print("做完了：" + ("；".join(summaries) if summaries else "无事件"))
+            payload = {}
+        status = payload.get("status", "done")
+        title = payload.get("title") or ev.get("summary", "")
+        who = LABELS.get(payload.get("claimed_by") or payload.get("assignee"), "")
+        if status == "needs-decision":
+            asks.append(decision_ask(payload, title))
+            summaries.append(
+                f"已生成决断卡：{title}（{who}，{payload.get('id', '')}）"[:400])
+        else:
+            summaries.append(
+                f"Muse 任务{labels.get(status, status)}：{title}"
+                f"（{who}，{payload.get('id', '')}）结果：{payload.get('outcome', '')}"[:400])
+    prefix = "待你处理：" if asks and not answers else "做完了："
+    print(prefix + ("；".join(summaries) if summaries else "无事件"))
+    if asks:
+        print("```agent-autoloop")
+        print(json.dumps({"ask": asks[:5]}, ensure_ascii=False))
+        print("```")
     return 0
 
 
@@ -307,6 +447,10 @@ def main():
     p.add_argument("--status", required=True,
                    choices=["done", "needs-decision", "failed"])
     p.add_argument("--outcome", default="")
+    p.add_argument("--option", action="append", default=[],
+                   help="needs-decision 的决断选项，可重复 2 到 5 次")
+    p.add_argument("--recommend", type=int, default=None,
+                   help="推荐选项序号，从 0 开始")
     p = sub.add_parser("status")
     p.add_argument("--id", required=True)
     p = sub.add_parser("list")
