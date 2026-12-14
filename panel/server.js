@@ -67,10 +67,10 @@ function museInboxHtml() {
     tasks = Object.values(d.tasks || {});
   } catch {}
   tasks.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
-  const labels = { "muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse", "any": "任一 Muse" };
+  const labels = { "muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse（Noripchan）", "muse-noripchan4": "第三台 Muse（noripchan4）", "any": "任一 Muse" };
   const counts = {};
   for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
-  const summary = ["pending", "claimed", "done", "needs-decision", "failed"]
+  const summary = ["pending", "claimed", "done", "needs-decision", "decided", "failed"]
     .filter(s => counts[s]).map(s => `${s} ${counts[s]}`).join(" · ") || "暂无任务";
   const items = tasks.slice(0, 20).map(t => {
     const who = labels[t.claimed_by] || labels[t.assignee] || t.assignee || "";

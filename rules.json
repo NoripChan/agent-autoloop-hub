@@ -268,7 +268,7 @@
       "access": "edit"
     },
     "muse-inbox-notify": {
-      "name": "Muse任务完成通知",
+      "name": "Muse任务通知与决断",
       "worker": "v2ray",
       "use": "command",
       "command": [
@@ -616,7 +616,8 @@
         "types": [
           "muse.task.muse-outlook",
           "muse.task.colleague-muse",
-          "muse.task.any"
+          "muse.task.any",
+          "muse.task.muse-noripchan4"
         ]
       }
     },
@@ -630,6 +631,19 @@
         "source": "local",
         "types": [
           "muse.task.completed"
+        ]
+      }
+    },
+    {
+      "name": "Muse任务决断",
+      "to": "muse-inbox-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "muse-inbox",
+      "tell": "needed",
+      "when": {
+        "source": "local",
+        "types": [
+          "muse.task.decision-needed"
         ]
       }
     }
