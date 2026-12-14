@@ -1,0 +1,11 @@
+[Unit]
+Description=Agent 自动化中台
+
+[Service]
+Environment="AGENT_AUTOLOOP_HOME=/home/ubuntu/.agent-autoloop"
+ExecStart="/home/ubuntu/.local/node24/bin/node" "--disable-warning=ExperimentalWarning" "/home/ubuntu/.agent-autoloop/app/bin/agent-autoloop.ts" "up"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

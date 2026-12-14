@@ -1,0 +1,648 @@
+// The worker: on a machine that nothing can reach, it keeps coming to the hub for work and starts an agent for each
+// job. An agent runs detached, in its own process group, writing to files, so the worker can stop and come back and
+// find it still going, or finished. A job is saved before anything slow happens; a result is saved before it's handed
+// in and stays until the hub has taken it.
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { readdir, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { HubError, type Hub } from "../protocol/client.ts";
+import { HOME } from "../host/home.ts";
+import type { Job } from "../protocol/job.ts";
+import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
+import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
+import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
+import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
+
+const RUNS = path.join(HOME, "worker", "runs");
+const NOTHING: Usage = { input: 0, output: 0, cached: 0, cost: 0 };
+const TIMEOUT_MINUTES = 180;
+/** A reader of the turn's end that doesn't exit is given this long. */
+const GRACE = 30_000;
+/** A process told to stop is given this long. */
+const STOP_GRACE = 10_000;
+const REPAIRS = 2;
+const KEEP_DAYS = 14;
+const WAIT = 50;
+const PAUSE = 30_000;
+const UNREACHABLE = 10 * 60_000;
+/** How often the in-memory index is reconciled with the run directories on disk. */
+const RECONCILE = 15 * 60_000;
+/** How often a recovered run is asked about with ps; its exit file covers the ordinary end. */
+const ALIVE_EVERY = 30_000;
+/** Tidying finished runs: a slice at a time, and a fresh look at the directories hourly. */
+const TIDY_SLICE = 200;
+const TIDY_BUDGET_MS = 50;
+const TIDY_EVERY = 3600_000;
+const TELL_TRIES = 5;
+/** Enough of a long output to find what's at either end of it, while it runs. */
+const HEAD = 64 * 1024;
+const TAIL = 1024 * 1024;
+
+type Entry = {
+  run: number;
+  token: string;
+  attempt: number;
+  job: Job;
+  dir: string;
+  prompt: string;
+  turn: number;
+  session: string;
+  resume: string | null;
+  repairs: number;
+  triedFresh: boolean;
+  usage?: Usage;
+  usageBaseline?: Usage;
+  pid?: number;
+  launchedAt?: number;
+  finishedAt?: number;
+  told?: string;
+  stopping?: number;
+  why?: "cancel" | "timeout" | "finished";
+  result?: Result;
+};
+export type WorkerHub = Pick<Hub, "work" | "started" | "result">;
+export type WorkerOptions = {
+  hub: WorkerHub;
+  name: string;
+  capacity?: number;
+  log?: (line: string) => void;
+  /** Run when the hub can't be reached for ten minutes, with {text} in it: nothing else can tell the owner then. */
+  unreachable?: string[];
+  wait?: number;
+  now?: () => number;
+};
+
+function save(entry: Entry) {
+  const file = path.join(entry.dir, "entry.json");
+  writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
+}
+
+/** How far a launch took its session's total. One that didn't go on in that session started it from nothing. */
+function sessionRise(entry: Entry, { session, sessionUsage }: Reading) {
+  if (!session || !sessionUsage) return;
+  saveUsage(entry.job.agent.use, session, sessionUsage);
+  return usageDelta(sessionUsage, session === entry.resume ? entry.usageBaseline : NOTHING);
+}
+
+/** What the agent's environment gets: never the hub's secrets, and nothing of a session the worker itself may be in. */
+function agentEnvironment(entry: Entry) {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (/^(AGENT_AUTOLOOP_|CLAUDECODE$|CLAUDE_CODE_|CODEX_(?!HOME$))/.test(name)) continue;
+    env[name] = value;
+  }
+  return {
+    ...env,
+    AGENT_AUTOLOOP_HOME: HOME,
+    AGENT_AUTOLOOP_RUN: String(entry.run),
+    AGENT_AUTOLOOP_CONTEXT: path.join(entry.dir, "context.json"),
+  };
+}
+
+const files = (entry: Entry) => ({
+  out: path.join(entry.dir, `stdout-${entry.turn}.log`),
+  err: path.join(entry.dir, `stderr-${entry.turn}.log`),
+  exit: path.join(entry.dir, `exit-${entry.turn}`),
+  command: path.join(entry.dir, `command-${entry.turn}.sh`),
+});
+const quoted = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`;
+const marker = (entry: Entry) => `agent-autoloop-run:${entry.run}:${entry.attempt}:${entry.turn}`;
+
+/** Whether the run's process is still going: false when it is gone, null when we could not look. */
+function alive(entry: Entry): boolean | null {
+  if (!entry.pid) return false;
+  try {
+    const command = execFileSync("ps", ["-p", String(entry.pid), "-o", "command="], { encoding: "utf8" });
+    return command.includes(marker(entry));
+  } catch (error) {
+    // A process that is gone makes ps exit with status 1; anything else (EPERM, EACCES, a spawn
+    // failure) means we could not look, which is not the same as it being gone.
+    const status = (error as { status?: number | null }).status;
+    if (status === 1) return false;
+    return null;
+  }
+}
+
+function signal(entry: Entry, name: NodeJS.Signals) {
+  try {
+    if (entry.pid) process.kill(-entry.pid, name);
+  } catch {}
+}
+
+/** Whether anything in the run's group is still going, null when we could not look. */
+function groupAlive(entry: Entry): boolean | null {
+  // The wrapper can die before a child; zombies have already stopped and only their parent can reap them.
+  try {
+    return execFileSync("ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
+      .trim()
+      .split("\n")
+      .some((line) => {
+        const [group, state] = line.trim().split(/\s+/);
+        return Number(group) === entry.pid && !state.startsWith("Z");
+      });
+  } catch {
+    return null;
+  }
+}
+
+function snapshot(file: string) {
+  if (!existsSync(file)) return "";
+  const size = statSync(file).size;
+  if (size <= HEAD + TAIL) return readFileSync(file, "utf8");
+  const fd = openSync(file, "r");
+  try {
+    const head = Buffer.alloc(HEAD);
+    const end = Buffer.alloc(TAIL);
+    readSync(fd, head, 0, HEAD, 0);
+    readSync(fd, end, 0, TAIL, size - TAIL);
+    return `${head.toString("utf8")}\n${end.toString("utf8")}`;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function createWorker({
+  hub,
+  name,
+  capacity = 2,
+  log = () => {},
+  unreachable,
+  wait = WAIT,
+  now = Date.now,
+}: WorkerOptions) {
+  let claim = randomUUID();
+  let unreachableSince: number | null = null;
+  let told = false;
+  let tries = 0;
+  let blind = false;
+  mkdirSync(RUNS, { recursive: true, mode: 0o700 });
+
+  // What's in hand, kept in memory: finished runs leave directories behind for a fortnight, and
+  // rescanning all of them on every tick stalls the hub when they share a process. The directories
+  // are read once to recover after a restart, then only on a slow reconcile that catches anything
+  // another worker instance settled or started meanwhile.
+  const active = new Map<string, Entry>();
+  let recoveredAt: number | null = null;
+  const keyOf = (entry: Entry) => path.basename(entry.dir);
+  function recover() {
+    const seen = new Set<string>();
+    for (const id of readdirSync(RUNS)) {
+      try {
+        const entry = JSON.parse(readFileSync(path.join(RUNS, id, "entry.json"), "utf8")) as Entry;
+        seen.add(id);
+        if (!active.has(id)) active.set(id, entry);
+      } catch {}
+    }
+    for (const id of active.keys()) if (!seen.has(id)) active.delete(id);
+    recoveredAt = now();
+  }
+  const entries = () => {
+    if (recoveredAt === null || now() - recoveredAt >= RECONCILE) recover();
+    return [...active.values()].sort((a, b) => a.run - b.run || a.attempt - b.attempt);
+  };
+
+  // Per-entry runtime state that needn't survive a restart: whether this process launched it and
+  // saw it exit, what its output looked like at the last read, and when ps last vouched for it.
+  type Runtime = {
+    launchedHere?: boolean;
+    exitedTurn?: number;
+    statKey?: string;
+    reading?: Reading;
+    aliveAt?: number;
+    busy?: boolean;
+    again?: boolean;
+    settled?: boolean;
+  };
+  const runtime = new WeakMap<Entry, Runtime>();
+  const rt = (entry: Entry) => {
+    let state = runtime.get(entry);
+    if (!state) runtime.set(entry, (state = {}));
+    return state;
+  };
+
+  /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
+  function launch(entry: Entry, adapter: Adapter, prompt: string) {
+    entry.turn += 1;
+    entry.launchedAt = now();
+    entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
+    delete entry.finishedAt;
+    delete entry.pid;
+    delete entry.stopping;
+    delete entry.why;
+    save(entry);
+    const { rule, agent } = entry.job;
+    const cwd = rule.cwd.replace(/^~(?=\/)/, homedir());
+    const turn: Turn = {
+      prompt,
+      session: entry.session,
+      resume: entry.resume,
+      cwd,
+      model: agent.model,
+      effort: agent.effort,
+      access: agent.access as Turn["access"],
+      command: agent.command,
+      contextFile: path.join(entry.dir, "context.json"),
+      folder: entry.dir,
+    };
+    if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
+    const argv = adapter.command(turn);
+    const { out, err, exit, command } = files(entry);
+    // Login shells don't agree on how a command reads its arguments (fish has no $0 or $@), so the command waits in a
+    // file for /bin/sh. Its path travels by environment because the install path can hold any character.
+    writeFileSync(command, `unset AGENT_AUTOLOOP_COMMAND\nexec ${argv.map(quoted).join(" ")}\n`, { mode: 0o600 });
+    // Output and the exit code go through the shell, so they land in their files even if this program has gone by then.
+    const script = [
+      "out=$1",
+      "err=$2",
+      "result=$3",
+      "shift 3",
+      "umask 077",
+      '"$@" >"$out" 2>"$err"',
+      'echo $? >"$result.tmp"',
+      'mv "$result.tmp" "$result"',
+      // A final external command can replace the shell before publishing its exit file.
+      ":",
+    ].join("\n");
+    // The login shell gives it the PATH and sign-in its owner has in a terminal; launchd and systemd give neither.
+    const login = [process.env.SHELL ?? "/bin/sh", "-lc", 'exec /bin/sh "$AGENT_AUTOLOOP_COMMAND"'];
+    const child = spawn("/bin/sh", ["-c", script, marker(entry), out, err, exit, ...login], {
+      cwd,
+      env: { ...agentEnvironment(entry), AGENT_AUTOLOOP_COMMAND: command },
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", (error) => log(`run ${entry.run}: ${error}`));
+    const state = rt(entry);
+    state.launchedHere = true;
+    delete state.exitedTurn;
+    delete state.statKey;
+    delete state.reading;
+    delete state.aliveAt;
+    const launchedTurn = entry.turn;
+    child.on("exit", () => {
+      state.exitedTurn = launchedTurn;
+      // A streaming agent is already looked at every tick; only a final-only one needs its exit
+      // to be the thing that hands the result in.
+      if (adapter.finalOnly) void checkAndSettle(entry);
+    });
+    child.unref();
+    entry.pid = child.pid;
+    save(entry);
+    log(`run ${entry.run} (${rule.name}) turn ${entry.turn} started, pid ${child.pid}`);
+  }
+
+  function endWith(entry: Entry, result: Result) {
+    entry.result = result;
+    save(entry);
+  }
+
+  async function start(job: Job) {
+    const dir = path.join(RUNS, `${job.run}-${job.attempt}`);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const entry: Entry = {
+      run: job.run,
+      token: job.token,
+      attempt: job.attempt,
+      job,
+      dir,
+      prompt: "",
+      turn: 0,
+      session: job.session ?? randomUUID(),
+      resume: job.session,
+      repairs: 0,
+      triedFresh: false,
+    };
+    // Kept before anything slow: a worker stopped from here on still has the job.
+    save(entry);
+    active.set(keyOf(entry), entry);
+    try {
+      writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
+      const adapter = await adapterFor(job.agent.use);
+      entry.prompt = promptFor(job, path.join(dir, "context.json"));
+      save(entry);
+      launch(entry, adapter, entry.prompt);
+    } catch (error) {
+      endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+    }
+  }
+
+  function read(entry: Entry, adapter: Adapter, code: number | null): Reading {
+    const { out, err } = files(entry);
+    return adapter.read(snapshot(out), code, code === null ? "" : snapshot(err));
+  }
+
+  function discardReceipt(entry: Entry, adapter: Adapter, problem: string) {
+    const original = { ...entry, turn: entry.turn - entry.repairs };
+    const reading = read(original, adapter, 0);
+    const { result } = resultFrom(readMessage(reading.text!), {
+      session: reading.session ?? (adapter.link ? entry.session : undefined),
+      usage: entry.usage,
+    });
+    const notice: Notice = {
+      title: `「${entry.job.rule.name}」的回执读不懂`,
+      text: `这一轮按第一行算结束了，但它要中台做的事没有生效（${problem}）。原文在 ${files(original).out}。`,
+    };
+    endWith(entry, { ...result, notice: [...(result.notice ?? []), notice] });
+  }
+
+  /** A turn has ended. What it said is a result, or a reason to ask it again without redoing anything. */
+  function conclude(entry: Entry, adapter: Adapter, code: number | null) {
+    // One ended because its turn was over but it wouldn't exit said what it had to say first.
+    const seen = read(entry, adapter, entry.finishedAt ? 0 : code);
+    entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
+    const session = seen.session ?? (entry.turn > 0 && adapter.link ? entry.session : undefined);
+    if (seen.session) entry.session = seen.session;
+    const usage = entry.usage && { usage: entry.usage };
+    const known = session && { session };
+    if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
+    if (entry.why === "timeout") {
+      const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
+      const error = `超过 ${minutes} 分钟还没结束，已停止`;
+      if (entry.repairs) return discardReceipt(entry, adapter, error);
+      return endWith(entry, { outcome: "failed", error, ...known, ...usage });
+    }
+    if (seen.error !== undefined || !seen.text?.trim()) {
+      const error = seen.error || "没留下结果";
+      if (entry.repairs) return discardReceipt(entry, adapter, error);
+      // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
+      // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
+      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
+        log(`run ${entry.run}: couldn't go on in ${entry.resume} (${error}); starting a new session`);
+        entry.triedFresh = true;
+        entry.resume = null;
+        entry.session = randomUUID();
+        try {
+          launch(entry, adapter, entry.prompt);
+          return;
+        } catch (failure) {
+          return endWith(entry, { outcome: "failed", error: String(failure).slice(0, 500) });
+        }
+      }
+      return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
+    }
+    const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: entry.usage });
+    if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
+    if (!problem) return endWith(entry, result);
+    // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
+    if (adapter.link && entry.repairs < REPAIRS && seen.session) {
+      log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
+      entry.repairs += 1;
+      entry.resume = seen.session;
+      try {
+        launch(entry, adapter, repairPrompt(problem));
+        return;
+      } catch (error) {
+        return discardReceipt(entry, adapter, String(error));
+      }
+    }
+    discardReceipt(entry, adapter, problem);
+  }
+
+  /** Looks at a run in hand: still going, to be stopped, or ended. */
+  async function check(entry: Entry) {
+    if (entry.result) return;
+    let adapter: Adapter;
+    try {
+      adapter = await adapterFor(entry.job.agent.use);
+    } catch (error) {
+      return endWith(entry, { outcome: "failed", error: String((error as Error).message).slice(0, 500) });
+    }
+    if (entry.turn === 0) {
+      // The worker stopped while starting it, before anything was launched.
+      if (!entry.prompt) entry.prompt = promptFor(entry.job, path.join(entry.dir, "context.json"));
+      try {
+        writeFileSync(path.join(entry.dir, "context.json"), JSON.stringify(entry.job.context, null, 2), {
+          mode: 0o600,
+        });
+        return launch(entry, adapter, entry.prompt);
+      } catch (error) {
+        return endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+      }
+    }
+    const { exit } = files(entry);
+    if (entry.stopping !== undefined) {
+      const going = groupAlive(entry);
+      if (going !== false) {
+        const overdue = now() - entry.stopping > STOP_GRACE;
+        if (overdue) signal(entry, "SIGKILL");
+        // Unable to look, the kill is the last we can know of it; waiting to see it gone would hold the run forever.
+        if (going || !overdue) return;
+      }
+      return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
+    }
+    if (existsSync(exit)) return conclude(entry, adapter, Number(readFileSync(exit, "utf8").trim()));
+    const state = rt(entry);
+    if (state.exitedTurn === entry.turn) return conclude(entry, adapter, null);
+    // A run this process launched reports its own exit; a recovered one is asked about with ps,
+    // but not every tick: the exit file covers the ordinary end, and ps is only for a wrapper
+    // that died without publishing one.
+    if (!state.launchedHere && (state.aliveAt === undefined || now() - state.aliveAt >= ALIVE_EVERY)) {
+      state.aliveAt = now();
+      // The shell can publish its exit between the first file check and ps returning.
+      const looking = alive(entry);
+      if (looking === false) {
+        return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
+      }
+      // Unable to look, the run counts as still going, so its timeout and its finished turn still end it.
+      if (looking === null && !blind) log(`couldn't run ps; runs count as going until they end or time out`);
+      blind = looking === null;
+    }
+    // A final-only agent says nothing until it exits. A streaming one is reread only when its
+    // output actually changed since the last look.
+    let seen: Reading = {};
+    if (!adapter.finalOnly) {
+      const { out } = files(entry);
+      const stat = existsSync(out) ? statSync(out) : null;
+      const statKey = stat ? `${stat.size}:${stat.mtimeMs}` : "none";
+      if (state.statKey === statKey && state.reading) seen = state.reading;
+      else {
+        seen = read(entry, adapter, null);
+        state.statKey = statKey;
+        state.reading = seen;
+      }
+    }
+    const session = seen.session ?? (adapter.link ? (entry.resume ?? entry.session) : undefined);
+    if (session && session !== entry.told) {
+      try {
+        await hub.started(entry.run, entry.token, { session, ...(adapter.link && { link: adapter.link(session) }) });
+        entry.told = session;
+        save(entry);
+      } catch (error) {
+        log(`run ${entry.run}: couldn't say it started: ${error}`);
+      }
+    }
+    const moment = now();
+    const limit = (entry.job.agent.timeout ?? TIMEOUT_MINUTES) * 60_000;
+    if (moment - (entry.launchedAt ?? moment) > limit) return stop(entry, "timeout");
+    if (seen.finished) {
+      // Its turn is over but it hasn't gone: whatever it's stuck on, the answer is already there.
+      if (!entry.finishedAt) {
+        entry.finishedAt = moment;
+        save(entry);
+      } else if (moment - entry.finishedAt > GRACE) {
+        stop(entry, "finished");
+      }
+    }
+  }
+
+  function stop(entry: Entry, why: "cancel" | "timeout" | "finished") {
+    if (entry.stopping !== undefined || entry.result) return;
+    entry.stopping = now();
+    entry.why = why;
+    save(entry);
+    signal(entry, "SIGTERM");
+    log(`run ${entry.run}: stopping (${why})`);
+  }
+
+  /** Hands in what has ended. One the hub can't take now waits for next time; one it refuses is dropped and said so. */
+  async function settle(entry: Entry) {
+    if (!entry.result || rt(entry).settled) return;
+    try {
+      const answer = await hub.result(entry.run, entry.token, entry.result);
+      for (const item of answer?.rejected ?? []) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
+      log(`run ${entry.run}: ${entry.result.outcome}`);
+    } catch (error) {
+      if (!(error instanceof HubError) || error.status >= 500) {
+        return log(`run ${entry.run}: couldn't hand in the result: ${error}`);
+      }
+      log(`run ${entry.run}: the hub refused its result (${error.status}: ${error.message}); dropped`);
+    }
+    rt(entry).settled = true;
+    unlinkSync(path.join(entry.dir, "entry.json"));
+    active.delete(keyOf(entry));
+  }
+
+  /** Nothing else can tell the owner when the hub is what's gone. */
+  function watchHub(reachable: boolean, moment: number) {
+    if (reachable) {
+      unreachableSince = null;
+      told = false;
+      tries = 0;
+      return;
+    }
+    unreachableSince ??= moment;
+    if (!unreachable?.length || told || tries >= TELL_TRIES || moment - unreachableSince < UNREACHABLE) return;
+    tries += 1;
+    const minutes = Math.floor((moment - unreachableSince) / 60_000);
+    const text = `${name} 连不上中台已经 ${minutes} 分钟了，派给它的活暂时没人接；它还在一直重试。`;
+    const [program, ...args] = unreachable;
+    try {
+      execFileSync(
+        program,
+        args.map((part) => part.replaceAll("{text}", text)),
+        { timeout: 60_000, stdio: "ignore" },
+      );
+      told = true;
+    } catch (error) {
+      log(`couldn't tell anyone the hub is gone: ${error}`);
+    }
+  }
+
+  /** Check then settle one entry, never twice at once: a tick and an exit event can race. */
+  async function checkAndSettle(entry: Entry) {
+    const state = rt(entry);
+    if (state.busy) {
+      state.again = true;
+      return;
+    }
+    state.busy = true;
+    try {
+      do {
+        state.again = false;
+        await check(entry);
+        await settle(entry);
+      } while (state.again && active.has(keyOf(entry)));
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /** One round: look at what's in hand, hand in what's ended, come for more. Whether the hub could be reached. */
+  async function tick() {
+    for (const entry of entries()) await checkAndSettle(entry);
+    const held = entries();
+    let reachable = true;
+    try {
+      const answer = await hub.work({
+        claim,
+        wait: held.length ? 1 : wait,
+        running: held.map((entry) => entry.run),
+        capacity: held.length < capacity,
+      });
+      for (const id of answer?.cancel ?? []) {
+        const entry = held.find((entry) => entry.run === id);
+        if (entry) stop(entry, "cancel");
+      }
+      if (answer?.job) {
+        claim = randomUUID();
+        await start(answer.job);
+      }
+    } catch (error) {
+      log(`couldn't reach the hub: ${error}`);
+      reachable = false;
+    }
+    watchHub(reachable, now());
+    // Tidying is background work: only in rounds with nothing in hand.
+    if (!entries().length && (tidyQueue.length || tidyLookedAt === null || now() - tidyLookedAt >= TIDY_EVERY))
+      await tidy();
+    return reachable;
+  }
+
+  /**
+   * Output of finished runs is kept a while for looking into, then goes. A slice at a time:
+   * the whole history in one pass is exactly the stall the active index exists to avoid.
+   */
+  let tidyQueue: string[] = [];
+  let tidyLookedAt: number | null = null;
+  async function tidy(moment = now()) {
+    if (!tidyQueue.length && (tidyLookedAt === null || moment - tidyLookedAt >= TIDY_EVERY)) {
+      tidyQueue = await readdir(RUNS).catch(() => []);
+      tidyLookedAt = moment;
+    }
+    const started = Date.now();
+    let scanned = 0;
+    let removed = 0;
+    while (tidyQueue.length && scanned < TIDY_SLICE && Date.now() - started < TIDY_BUDGET_MS) {
+      const id = tidyQueue.shift()!;
+      scanned += 1;
+      if (active.has(id)) continue;
+      const dir = path.join(RUNS, id);
+      try {
+        const expired = moment - (await stat(dir)).mtimeMs > KEEP_DAYS * 24 * 3600_000;
+        if (expired && !existsSync(path.join(dir, "entry.json"))) {
+          await rm(dir, { recursive: true, force: true });
+          removed += 1;
+        }
+      } catch (error) {
+        log(`tidy ${id}: ${error}`);
+      }
+    }
+    return { scanned, removed, remaining: tidyQueue.length };
+  }
+
+  async function run(signalled: AbortSignal) {
+    log(`worker ${name} started`);
+    await tidy();
+    while (!signalled.aborted) {
+      if (!(await tick())) await new Promise((resolve) => setTimeout(resolve, PAUSE));
+    }
+  }
+
+  return { tick, run, entries, tidy };
+}

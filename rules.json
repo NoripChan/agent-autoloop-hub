@@ -1,0 +1,671 @@
+{
+  "sources": {
+    "local": {
+      "name": "本机"
+    },
+    "website-watch-shoe": {
+      "name": "网站巡检-鞋材站"
+    },
+    "website-watch-diaper": {
+      "name": "网站巡检-纸尿裤站"
+    },
+    "muse": {
+      "name": "Muse 云电脑"
+    },
+    "fault-watch": {
+      "name": "故障上报脚本（看门狗 / 日志哨兵）"
+    },
+    "tailscale": {
+      "name": "Tailscale",
+      "adapter": "tailscale-source"
+    }
+  },
+  "agents": {
+    "website-check-shoe": {
+      "name": "网站检查脚本-鞋材站",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/home/ubuntu/.local/node24/bin/node",
+        "{cwd}/check.ts",
+        "{cwd}/shoe.json"
+      ]
+    },
+    "website-check-diaper": {
+      "name": "网站检查脚本-纸尿裤站",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/home/ubuntu/.local/node24/bin/node",
+        "{cwd}/check.ts",
+        "{cwd}/diaper.json"
+      ]
+    },
+    "ai-news-daily": {
+      "name": "AI 新闻全量",
+      "worker": "gcp",
+      "use": "command",
+      "command": [
+        "/bin/bash",
+        "-c",
+        "/bin/bash /home/norip/Ops/scripts/ai-news/run_hot_filter.sh >> /home/norip/.ai_news/cron_daily.log 2>&1; echo '做完了：AI 新闻每日全量已跑完，详见日志'"
+      ]
+    },
+    "ai-news-breaking": {
+      "name": "AI 新闻突发",
+      "worker": "gcp",
+      "use": "command",
+      "command": [
+        "/bin/bash",
+        "-c",
+        "/bin/bash /home/norip/Ops/scripts/ai-news/run_hot_filter.sh --breaking-only >> /home/norip/.ai_news/cron_hourly.log 2>&1; echo '做完了：AI 新闻每小时突发已跑完，详见日志'"
+      ]
+    },
+    "backup-v2ray": {
+      "name": "备份到R2D-v2ray",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/bin/bash",
+        "-c",
+        "/home/ubuntu/Ops/scripts/backup/backup_to_r2d_ftp.sh >> /home/ubuntu/.backup_r2d.log 2>&1; echo '做完了：备份到 R2D已跑完，详见日志'"
+      ]
+    },
+    "backup-gcp": {
+      "name": "备份到R2D-gcp",
+      "worker": "gcp",
+      "use": "command",
+      "command": [
+        "/bin/bash",
+        "-c",
+        "/home/norip/Ops/scripts/backup/backup_to_r2d_ftp.sh >> /home/norip/.backup_r2d.log 2>&1; echo '做完了：备份到 R2D已跑完，详见日志'"
+      ]
+    },
+    "backup-oracle-new": {
+      "name": "备份到R2D-oracle-new",
+      "worker": "oracle-new",
+      "use": "command",
+      "command": [
+        "/bin/bash",
+        "-c",
+        "/home/ubuntu/Ops/scripts/backup/backup_to_r2d_ftp.sh >> /home/ubuntu/.backup_r2d.log 2>&1; echo '做完了：备份到 R2D已跑完，详见日志'"
+      ]
+    },
+    "agnes-instabox": {
+      "name": "Agnes",
+      "worker": "instabox",
+      "use": "command",
+      "command": [
+        "python3",
+        "/data/home/ai_agents/agnes.py",
+        "{prompt}"
+      ]
+    },
+    "cf-ai-instabox": {
+      "name": "Cloudflare AI",
+      "worker": "instabox",
+      "use": "command",
+      "command": [
+        "python3",
+        "/data/home/ai_agents/cf_ai.py",
+        "{prompt}"
+      ]
+    },
+    "muse-cloud": {
+      "name": "Muse（云电脑）",
+      "worker": "muse-cloud",
+      "use": "command",
+      "command": [
+        "echo",
+        "Muse runs elsewhere"
+      ],
+      "access": "read"
+    },
+    "p0-notify": {
+      "name": "P0 故障通知",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/fault-notify/notify_p0.py"
+      ],
+      "access": "read"
+    },
+    "gemini-instabox": {
+      "name": "Gemini",
+      "worker": "instabox",
+      "use": "command",
+      "command": [
+        "python3",
+        "/data/home/ai_agents/gemini.py",
+        "{prompt}"
+      ],
+      "access": "read"
+    },
+    "morning-summary": {
+      "name": "每日早报",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "{cwd}/morning_summary.py"
+      ]
+    },
+    "agy-gemini-v2ray": {
+      "name": "Antigravity v2ray Gemini",
+      "use": "agy",
+      "worker": "v2ray",
+      "model": "gemini-4-hydrogen-medium",
+      "access": "read"
+    },
+    "router-sentinel": {
+      "name": "路由器哨兵脚本",
+      "worker": "oracle-new",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/router-sentinel/router_sentinel.py"
+      ],
+      "access": "read"
+    },
+    "gcp2-command": {
+      "name": "gcp2 脚本",
+      "worker": "gcp2",
+      "use": "command",
+      "command": [
+        "/bin/bash",
+        "-c",
+        "echo 做完了：gcp2 worker 在线"
+      ]
+    },
+    "cast-agy-google": {
+      "name": "派活 agy-google",
+      "use": "agy",
+      "worker": "gcp",
+      "model": "gemini-4-hydrogen-medium",
+      "access": "read"
+    },
+    "cast-agy-v2ray": {
+      "name": "派活 agy-v2ray",
+      "use": "agy",
+      "worker": "v2ray",
+      "model": "gemini-4-hydrogen-medium",
+      "access": "read"
+    },
+    "cast-agy-oracle-new": {
+      "name": "派活 agy-oracle-new",
+      "use": "agy",
+      "worker": "oracle-new",
+      "model": "gemini-4-hydrogen-medium",
+      "access": "read"
+    },
+    "cast-agy-macmini": {
+      "name": "派活 agy-macmini",
+      "use": "agy",
+      "worker": "macmini",
+      "model": "gemini-4-hydrogen-medium",
+      "access": "edit"
+    },
+    "cast-codex-macmini": {
+      "name": "派活 codex-macmini",
+      "use": "command",
+      "worker": "macmini",
+      "command": [
+        "/Users/noripchan/.local/bin/codex",
+        "exec",
+        "--skip-git-repo-check",
+        "{prompt}"
+      ],
+      "access": "read"
+    },
+    "workbench-notify": {
+      "name": "工作台交接通知",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/workbench/notify_handoff.py"
+      ],
+      "access": "read"
+    },
+    "workbench-quota": {
+      "name": "工作台配额检查",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/workbench/quota_check.py"
+      ],
+      "access": "read"
+    },
+    "workbench-backup": {
+      "name": "工作台备份镜像",
+      "worker": "macmini",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/Users/noripchan/.local/share/hub-workbench/backup_pull.py"
+      ]
+    },
+    "workbench-cleanup": {
+      "name": "工作台自动清理",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/workbench/cleanup.py"
+      ]
+    },
+    "muse-inbox-enqueue": {
+      "name": "Muse任务投递箱入队",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/muse-inbox/muse_inbox.py",
+        "enqueue-from-context"
+      ],
+      "access": "edit"
+    },
+    "muse-inbox-notify": {
+      "name": "Muse任务完成通知",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/muse-inbox/muse_inbox.py",
+        "notify-from-context"
+      ],
+      "access": "edit"
+    }
+  },
+  "channels": {
+    "telegram": {
+      "name": "Telegram",
+      "answerers": [
+        "8509806382"
+      ]
+    },
+    "slack": {
+      "name": "Slack",
+      "links": true
+    },
+    "bark": {
+      "name": "Bark"
+    }
+  },
+  "rules": [
+    {
+      "name": "检查鞋材站",
+      "when": {
+        "cron": "*/5 * * * *"
+      },
+      "to": "website-check-shoe",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/website-watch",
+      "group": "website-probe-shoe",
+      "tell": "needed",
+      "emits": {
+        "source": "website-watch-shoe",
+        "types": [
+          "site.down",
+          "site.recovered"
+        ]
+      }
+    },
+    {
+      "name": "检查纸尿裤站",
+      "when": {
+        "cron": "*/5 * * * *"
+      },
+      "to": "website-check-diaper",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/website-watch",
+      "group": "website-probe-diaper",
+      "tell": "needed",
+      "emits": {
+        "source": "website-watch-diaper",
+        "types": [
+          "site.down",
+          "site.recovered"
+        ]
+      }
+    },
+    {
+      "name": "AI 新闻每日全量",
+      "when": {
+        "cron": "30 7 * * *"
+      },
+      "to": "ai-news-daily",
+      "cwd": "/home/norip/Ops/scripts/ai-news",
+      "group": "ai-news-daily",
+      "tell": "needed"
+    },
+    {
+      "name": "AI 新闻每小时突发",
+      "when": {
+        "cron": "0 * * * *"
+      },
+      "to": "ai-news-breaking",
+      "cwd": "/home/norip/Ops/scripts/ai-news",
+      "group": "ai-news-breaking",
+      "tell": "needed"
+    },
+    {
+      "name": "备份到R2D-v2ray",
+      "when": {
+        "cron": "0 6 * * 1"
+      },
+      "to": "backup-v2ray",
+      "cwd": "/home/ubuntu/Ops/scripts/backup",
+      "group": "backup-v2ray",
+      "tell": "needed"
+    },
+    {
+      "name": "备份到R2D-gcp",
+      "when": {
+        "cron": "0 3 * * 5"
+      },
+      "to": "backup-gcp",
+      "cwd": "/home/norip/Ops/scripts/backup",
+      "group": "backup-gcp",
+      "tell": "needed"
+    },
+    {
+      "name": "备份到R2D-oracle-new",
+      "when": {
+        "cron": "0 1 * * 4"
+      },
+      "to": "backup-oracle-new",
+      "cwd": "/home/ubuntu/Ops/scripts/backup",
+      "group": "backup-oracle-new",
+      "tell": "needed"
+    },
+    {
+      "name": "AI-Agnes",
+      "when": {
+        "source": "muse",
+        "types": [
+          "ai.agnes"
+        ]
+      },
+      "to": "agnes-instabox",
+      "cwd": "/data/home/ai_agents",
+      "group": "agnes-instabox",
+      "tell": "needed"
+    },
+    {
+      "name": "AI-Cloudflare",
+      "when": {
+        "source": "muse",
+        "types": [
+          "ai.cf"
+        ]
+      },
+      "to": "cf-ai-instabox",
+      "cwd": "/data/home/ai_agents",
+      "group": "cf-ai-instabox",
+      "tell": "needed"
+    },
+    {
+      "name": "P0 故障通知",
+      "to": "p0-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/fault-notify",
+      "group": "fault-p0-notify",
+      "tell": "needed",
+      "when": {
+        "source": "fault-watch",
+        "types": [
+          "fault.p0"
+        ]
+      }
+    },
+    {
+      "name": "P0 故障 AI 排查",
+      "to": "agy-gemini-v2ray",
+      "cwd": "/home/ubuntu",
+      "group": "fault-p0-investigate",
+      "tell": "always",
+      "prompt": "你是故障排查员，只读，不准重启、修改、删除任何东西，不准动生产。先读上下文文件里 events[0] 的 detail，那是故障的原始资料（主机、服务、时间、关键日志），以它和当前实测为准。按顺序核实：容器是不是活着（docker ps）、关键容器日志最后 50 行、磁盘和内存、站内地址是不是 200、数据库探针 SELECT 1 能不能通。输出的第一行必须是最终结论，写给看不到过程的人看，用大白话，不写开场白，不写“现在了解了”“开始核实”这类过程句，核实过程写在结论后面。第一行这样写：查出原因、确认是误报、确认已自恢复、确认无需处理，都写“做完了：”加一句结论；只有查不下去才写“没跑成：”加原因。不要写“没事可做：”，否则结论卡发不出来。需要人决定才能修的，把问题写进回执的 ask 里，不要自己动手。",
+      "when": {
+        "source": "fault-watch",
+        "types": [
+          "fault.p0"
+        ]
+      }
+    },
+    {
+      "name": "AI-Gemini",
+      "to": "gemini-instabox",
+      "cwd": "/data/home/ai_agents",
+      "group": "gemini-instabox",
+      "tell": "needed",
+      "when": {
+        "source": "muse",
+        "types": [
+          "ai.gemini"
+        ]
+      }
+    },
+    {
+      "name": "每日早报",
+      "when": {
+        "cron": "0 8 * * *"
+      },
+      "to": "morning-summary",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/morning-summary",
+      "group": "morning-summary",
+      "tell": "always"
+    },
+    {
+      "name": "Tailscale 通知",
+      "when": {
+        "source": "tailscale",
+        "types": [
+          "tailscale.*"
+        ]
+      },
+      "to": "p0-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/fault-notify",
+      "group": "tailscale-notify",
+      "tell": "always"
+    },
+    {
+      "name": "路由器哨兵",
+      "when": {
+        "cron": "*/5 * * * *"
+      },
+      "to": "router-sentinel",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/router-sentinel",
+      "group": "router-sentinel",
+      "tell": "needed"
+    },
+    {
+      "name": "派活-agy-google",
+      "to": "cast-agy-google",
+      "cwd": "/home/norip/agent-cast-runs",
+      "group": "cast-agy-google",
+      "tell": "always",
+      "prompt": "你是派活执行成员。只在当前隔离工作目录内活动，不 SSH 到其他机器，不碰生产服务，不删数据，不发邮件。任务在事件 detail/summary 里。输出第一行必须是最终结论：完成写“做完了：”加一句结果摘要；做不了写“没跑成：”加原因；需要人决定写进回执 ask，不要自己扩大范围。过程写在结论后面。",
+      "when": {
+        "source": "muse",
+        "types": [
+          "cast.agy-google"
+        ]
+      }
+    },
+    {
+      "name": "派活-agy-v2ray",
+      "to": "cast-agy-v2ray",
+      "cwd": "/home/ubuntu/agent-cast-runs",
+      "group": "cast-agy-v2ray",
+      "tell": "always",
+      "prompt": "你是派活执行成员。只在当前隔离工作目录内活动，不 SSH 到其他机器，不碰生产服务，不删数据，不发邮件。任务在事件 detail/summary 里。输出第一行必须是最终结论：完成写“做完了：”加一句结果摘要；做不了写“没跑成：”加原因；需要人决定写进回执 ask，不要自己扩大范围。过程写在结论后面。",
+      "when": {
+        "source": "muse",
+        "types": [
+          "cast.agy-v2ray"
+        ]
+      }
+    },
+    {
+      "name": "派活-agy-oracle-new",
+      "to": "cast-agy-oracle-new",
+      "cwd": "/home/ubuntu/agent-cast-runs",
+      "group": "cast-agy-oracle-new",
+      "tell": "always",
+      "prompt": "你是派活执行成员。只在当前隔离工作目录内活动，不 SSH 到其他机器，不碰生产服务，不删数据，不发邮件。任务在事件 detail/summary 里。输出第一行必须是最终结论：完成写“做完了：”加一句结果摘要；做不了写“没跑成：”加原因；需要人决定写进回执 ask，不要自己扩大范围。过程写在结论后面。",
+      "when": {
+        "source": "muse",
+        "types": [
+          "cast.agy-oracle-new"
+        ]
+      }
+    },
+    {
+      "name": "派活-agy-macmini",
+      "to": "cast-agy-macmini",
+      "cwd": "/Users/noripchan/agent-cast-runs",
+      "group": "cast-agy-macmini",
+      "tell": "always",
+      "prompt": "你是派活执行成员。只在当前隔离工作目录内活动，不 SSH 到其他机器，不碰生产服务，不删数据，不发邮件。任务在事件 detail/summary 里。输出第一行必须是最终结论：完成写“做完了：”加一句结果摘要；做不了写“没跑成：”加原因；需要人决定写进回执 ask，不要自己扩大范围。过程写在结论后面。",
+      "when": {
+        "source": "muse",
+        "types": [
+          "cast.agy-macmini"
+        ]
+      }
+    },
+    {
+      "name": "派活-codex-macmini",
+      "to": "cast-codex-macmini",
+      "cwd": "/Users/noripchan/agent-cast-runs",
+      "group": "cast-codex-macmini",
+      "tell": "always",
+      "prompt": "你是派活执行成员。只在当前隔离工作目录内活动，不 SSH 到其他机器，不碰生产服务，不删数据，不发邮件。任务在事件 detail/summary 里。输出第一行必须是最终结论：完成写“做完了：”加一句结果摘要；做不了写“没跑成：”加原因；需要人决定写进回执 ask，不要自己扩大范围。过程写在结论后面。",
+      "when": {
+        "source": "muse",
+        "types": [
+          "cast.codex-macmini"
+        ]
+      }
+    },
+    {
+      "name": "派活-gcp2脚本",
+      "to": "gcp2-command",
+      "cwd": "/home/norip-google-vps-20261211",
+      "group": "cast-gcp2",
+      "tell": "always",
+      "when": {
+        "source": "muse",
+        "types": [
+          "cast.gcp2"
+        ]
+      }
+    },
+    {
+      "name": "工作台交接",
+      "to": "workbench-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/workbench",
+      "group": "workbench-handoff",
+      "tell": "needed",
+      "when": {
+        "source": "muse",
+        "types": [
+          "workbench.handoff",
+          "workbench.alert"
+        ]
+      }
+    },
+    {
+      "name": "工作台配额",
+      "when": {
+        "cron": "10 9 * * *"
+      },
+      "to": "workbench-quota",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/workbench",
+      "group": "workbench-quota",
+      "tell": "needed"
+    },
+    {
+      "name": "工作台备份",
+      "when": {
+        "cron": "30 3 * * 0"
+      },
+      "to": "workbench-backup",
+      "cwd": "/Users/noripchan/agent-workbench-backup",
+      "group": "workbench-backup",
+      "tell": "needed"
+    },
+    {
+      "name": "工作台清理",
+      "when": {
+        "cron": "15 9 * * *"
+      },
+      "to": "workbench-cleanup",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/workbench",
+      "group": "workbench-cleanup",
+      "tell": "needed"
+    },
+    {
+      "name": "Muse任务投递箱",
+      "to": "muse-inbox-enqueue",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "muse-inbox",
+      "tell": "needed",
+      "when": {
+        "source": "muse",
+        "types": [
+          "muse.task.muse-outlook",
+          "muse.task.colleague-muse",
+          "muse.task.any"
+        ]
+      }
+    },
+    {
+      "name": "Muse任务完成通知",
+      "to": "muse-inbox-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "muse-inbox",
+      "tell": "always",
+      "when": {
+        "source": "local",
+        "types": [
+          "muse.task.completed"
+        ]
+      }
+    }
+  ],
+  "elsewhere": [
+    {
+      "name": "两站询盘检查",
+      "source": "muse",
+      "to": "muse-cloud",
+      "cron": "0 9 * * *",
+      "where": "Muse 云电脑定时任务（Camoufox 查两站后台）"
+    },
+    {
+      "name": "ImportYeti 每周拉新",
+      "source": "muse",
+      "to": "muse-cloud",
+      "cron": "50 9 * * 1",
+      "where": "Muse 云电脑定时任务（每周一）"
+    },
+    {
+      "name": "2000家客户挖掘",
+      "source": "muse",
+      "to": "muse-cloud",
+      "cron": "*/30 * * * *",
+      "where": "Muse 云电脑定时任务 + InstaBox（每30分钟唤醒+核进度，只在新进展时向中台发卡）"
+    }
+  ],
+  "timezone": "Asia/Shanghai",
+  "askFirst": [
+    "删数据",
+    "停服",
+    "花钱",
+    "对外发消息",
+    "改产品方向",
+    "新建或轮换密钥",
+    "修改权限",
+    "动线上"
+  ]
+}

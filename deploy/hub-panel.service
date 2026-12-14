@@ -1,0 +1,10 @@
+[Unit]
+Description=Hub Card Panel
+After=network.target
+[Service]
+Type=simple
+ExecStart=/home/ubuntu/.local/node24/bin/node /home/ubuntu/.local/share/hub-panel/server.js
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=default.target

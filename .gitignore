@@ -1,0 +1,7 @@
+config.json
+secrets.env
+master.key
+hub.db*
+*.bak*
+__pycache__/
+tasks.json
