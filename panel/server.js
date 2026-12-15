@@ -277,6 +277,8 @@ async function page() {
   const open = s.cards || [];
   const decisions = open.filter(c => c.kind !== "notice");
   const notices = open.filter(c => c.kind === "notice");
+  // 全部已处理只清页面上已显示的通知（数字 id），点击后新到的通知不会被误清
+  const noticeIds = notices.filter(c => /^\d+$/.test(String(c.id ?? ""))).map(c => Number(c.id));
   const recent = (s.recentCards || []).slice(0, 20);
   const castRuns = (s.runs || [])
     .filter(r => String(r.agent || "").startsWith("cast-") || r.agent === "gcp2-command")
@@ -644,6 +646,28 @@ main.shell {
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
+}
+.sec-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.btn-resolve-all {
+  min-height: 36px;
+  padding: 6px 12px;
+  background: var(--t-bg, var(--surface-muted));
+  border-color: var(--t-border, var(--border-strong));
+  color: var(--t-text, var(--text-secondary));
+  white-space: nowrap;
+}
+.btn-resolve-all:hover {
+  border-color: var(--t-dot, var(--text-muted));
+  color: var(--text);
+}
+.btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
 }
 
 article.card {
@@ -1056,7 +1080,7 @@ button.chip.active .chip-count {
     <section id="sec-notices" class="panel-section span-5 tone-notice">
       <div class="sec-head">
         <div class="sec-title"><span class="sec-ico">${ICONS.notice}</span><h2>未处理通知</h2></div>
-        <span class="sec-count">${notices.length}</span>
+        <div class="sec-actions">${noticeIds.length ? `<button type="button" class="btn btn-resolve-all" id="resolve-all-notices" onclick="resolveAllNotices([${noticeIds.join(",")}])">全部已处理</button>` : ""}<span class="sec-count">${notices.length}</span></div>
       </div>
       ${notices.map(c => cardHtml(c, "open")).join("") || '<p class="empty">没有未处理通知</p>'}
     </section>
@@ -1119,6 +1143,32 @@ function resolveCard(id) {
   const reason = prompt('写一句处理结果', '已处理');
   if (reason) act(id, 'resolve', { reason });
 }
+async function resolveAllNotices(ids) {
+  if (!ids.length) return;
+  if (!confirm('确定把 ' + ids.length + ' 条未处理通知全部标记为已处理？\\n待决断卡不受影响。')) return;
+  const btn = document.getElementById('resolve-all-notices');
+  if (btn) { btn.disabled = true; btn.textContent = '处理中…'; }
+  document.body.classList.add('is-busy');
+  try {
+    const r = await fetch('api/notices/resolve-all', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: ids, reason: '全部已处理' })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { alert(j.error || r.status); return; }
+    if (j.failed && j.failed.length) {
+      alert('已处理 ' + (j.resolved || []).length + ' 条，' + j.failed.length + ' 条失败：'
+        + j.failed.map(f => '#' + f.id + ' ' + f.error).join('；'));
+    }
+    location.reload();
+  } catch (err) {
+    alert(err && err.message ? err.message : String(err));
+  } finally {
+    document.body.classList.remove('is-busy');
+    if (btn) { btn.disabled = false; btn.textContent = '全部已处理'; }
+  }
+}
 function filterInbox(status) {
   let shown = 0;
   const items = document.querySelectorAll('[data-inbox-status]');
@@ -1152,6 +1202,27 @@ document.querySelectorAll('[data-inbox-filter]').forEach(btn => {
 http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://x");
+    if (req.method === "POST" && /\/api\/notices\/resolve-all$/.test(url.pathname)) {
+      let body = "";
+      for await (const ch of req) body += ch;
+      const given = JSON.parse(body || "{}");
+      const ids = new Set((Array.isArray(given.ids) ? given.ids : []).filter(id => /^\d+$/.test(String(id))).map(Number));
+      const reason = String(given.reason || "全部已处理").trim().slice(0, 200) || "全部已处理";
+      const s = await hub("/v1/state");
+      // 只清请求的 id 里当前仍是通知卡的，决断卡和已处理/不存在的 id 一律不动
+      const targets = (s.cards || []).filter(c => c.kind === "notice" && ids.has(Number(c.id)));
+      const resolved = [], failed = [];
+      for (const c of targets) {
+        try {
+          await hub(`/v1/cards/${c.id}/resolve`, { method: "POST", body: JSON.stringify({ reason }) });
+          resolved.push(c.id);
+        } catch (e) {
+          failed.push({ id: c.id, error: String(e.message || e) });
+        }
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ resolved, failed, total: targets.length }));
+    }
     const m = url.pathname.match(/\/api\/cards\/(\d+)\/(answer|resolve)$/);
     if (req.method === "POST" && m) {
       let body = "";
