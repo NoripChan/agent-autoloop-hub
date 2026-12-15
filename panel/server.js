@@ -1,9 +1,12 @@
 // Hub card panel: read state + answer/resolve via hub API (owner key read server-side, never sent to browser)
 const http = require("http");
 const fs = require("fs");
-const HUB = "http://127.0.0.1:3350";
-const PORT = 3351;
-const owner = () => JSON.parse(fs.readFileSync("/home/ubuntu/.agent-autoloop/config.json", "utf8")).owner;
+const HUB = process.env.HUB_PANEL_HUB_URL || "http://127.0.0.1:3350";
+const PORT = Number(process.env.HUB_PANEL_PORT || 3351);
+const CONFIG_FILE = process.env.HUB_PANEL_CONFIG_FILE || "/home/ubuntu/.agent-autoloop/config.json";
+const INBOX_FILE = process.env.HUB_PANEL_INBOX_FILE || "/home/ubuntu/.agent-autoloop/work/muse-inbox/tasks.json";
+const WORKBENCH_ROOT = process.env.HUB_PANEL_WORKBENCH_ROOT || "/home/ubuntu/agent-workbench";
+const owner = () => JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")).owner;
 async function hub(path, opts = {}) {
   const r = await fetch(HUB + path, { ...opts, headers: { authorization: "Bearer " + owner(), "content-type": "application/json" } });
   const t = await r.text();
@@ -26,7 +29,7 @@ function cardHtml(c, mode) {
 <pre>${esc(c.text)}</pre>${choice}${result}<div class="row">${opts}${resolveBtn}</div>${answerText}</article>`;
 }
 function workbenchHtml() {
-  const root = "/home/ubuntu/agent-workbench";
+  const root = WORKBENCH_ROOT;
   const tasks = [];
   let total = 0;
   const walk = (dir, depth) => {
@@ -63,21 +66,35 @@ function workbenchHtml() {
 function museInboxHtml() {
   let tasks = [];
   try {
-    const d = JSON.parse(fs.readFileSync("/home/ubuntu/.agent-autoloop/work/muse-inbox/tasks.json", "utf8"));
+    const d = JSON.parse(fs.readFileSync(INBOX_FILE, "utf8"));
     tasks = Object.values(d.tasks || {});
   } catch {}
   tasks.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
   const labels = { "muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse（Noripchan）", "muse-noripchan4": "第三台 Muse（noripchan4）", "any": "任一 Muse" };
+  const statusLabels = { "pending": "待领取", "claimed": "处理中", "done": "已完成", "needs-decision": "需要决断", "decided": "已决断", "failed": "失败" };
   const counts = {};
   for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
-  const summary = ["pending", "claimed", "done", "needs-decision", "decided", "failed"]
-    .filter(s => counts[s]).map(s => `${s} ${counts[s]}`).join(" · ") || "暂无任务";
-  const items = tasks.slice(0, 20).map(t => {
+  // 标准状态全显示（含 0 件，点了有明确空提示）；未知状态也补一个标签，免得任务被藏起来
+  const extra = [...new Set(tasks.map(t => t.status).filter(st => st && !(st in statusLabels)))];
+  const statuses = [...Object.keys(statusLabels), ...extra];
+  const chip = (value, label, count) =>
+    `<button type="button" class="chip${value === "all" ? " active" : ""}" data-inbox-filter="${esc(value)}" aria-pressed="${value === "all"}">${esc(label)} ${count}</button>`;
+  const chips = `<div class="chips" role="group" aria-label="按状态筛选 Muse 投递箱任务">`
+    + chip("all", "全部", tasks.length)
+    + statuses.map(st => chip(st, (statusLabels[st] || st) + " " + st, counts[st] || 0)).join("")
+    + `</div>`;
+  // 全部任务都渲染（不再只截最近 20 件），否则点某个状态时老任务会筛不到、看起来像没有
+  const items = tasks.map(t => {
     const who = labels[t.claimed_by] || labels[t.assignee] || t.assignee || "";
     const whenText = t.created_at ? when(new Date(t.created_at * 1000).toISOString()) : "";
-    return `<article><header><b>${esc(t.title || t.id)}</b><span>${esc(t.status)} · ${whenText}</span></header><pre>${esc(t.id)}\n指派：${esc(labels[t.assignee] || t.assignee)}${t.claimed_by ? " · 领取：" + esc(who) : ""}${t.created_by ? " · 投递：" + esc(t.created_by) : ""}${t.detail ? "\n" + esc(String(t.detail).slice(0, 300)) : ""}${t.outcome ? "\n结果：" + esc(String(t.outcome).slice(0, 300)) : ""}</pre></article>`;
-  }).join("") || '<p class="empty">暂无投递箱任务</p>';
-  return { count: tasks.length, html: `<p class="empty">${esc(summary)}</p>` + items };
+    const statusText = statusLabels[t.status] ? statusLabels[t.status] + "（" + t.status + "）" : t.status;
+    return `<article data-inbox-status="${esc(t.status || "")}"><header><b>${esc(t.title || t.id)}</b><span>${esc(statusText)} · ${whenText}</span></header><pre>${esc(t.id)}\n指派：${esc(labels[t.assignee] || t.assignee)}${t.claimed_by ? " · 领取：" + esc(who) : ""}${t.created_by ? " · 投递：" + esc(t.created_by) : ""}${t.detail ? "\n" + esc(String(t.detail).slice(0, 300)) : ""}${t.outcome ? "\n结果：" + esc(String(t.outcome).slice(0, 300)) : ""}</pre></article>`;
+  }).join("");
+  const html = chips
+    + `<p class="empty" id="inbox-filter-note">显示全部 ${tasks.length} 件，点上面的标签按状态筛选</p>`
+    + `<div id="inbox-items">${items}</div>`
+    + `<p class="empty" id="inbox-filter-empty"${tasks.length ? " hidden" : ""}>该状态暂无任务</p>`;
+  return { count: tasks.length, html };
 }
 async function page() {
   const s = await hub("/v1/state");
@@ -100,7 +117,12 @@ header{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}header 
 pre{white-space:pre-wrap;word-break:break-word;font:13px/1.5 system-ui;color:#ccc;max-height:300px;overflow:auto}
 button{background:#2471a3;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:4px 4px 0 0;cursor:pointer}
 button.ghost{background:#444}input{flex:1;background:#111;color:#eee;border:1px solid #444;border-radius:8px;padding:8px}
-.row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.result{color:#82e0aa;font-size:13px}.empty{color:#888}</style></head>
+.row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.result{color:#82e0aa;font-size:13px}.empty{color:#888}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+button.chip{background:#333;color:#ccc;border:1px solid #555;border-radius:999px;padding:5px 11px;margin:0;font-size:13px}
+button.chip:hover{border-color:#999;color:#fff}
+button.chip.active{background:#2471a3;border-color:#2471a3;color:#fff}
+[hidden]{display:none!important}</style></head>
 <body><main><h1>中台卡片面板 <span class="count">待处理 ${open.length}</span></h1>
 <div class="grid">
 <section><h2>待决断（${decisions.length}）</h2>${decisions.map(c => cardHtml(c, "open")).join("") || '<p class="empty">没有待决断卡</p>'}</section>
@@ -113,6 +135,26 @@ button.ghost{background:#444}input{flex:1;background:#111;color:#eee;border:1px 
 async function act(id,action,body){const r=await fetch('api/cards/'+id+'/'+action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
 const j=await r.json().catch(()=>({}));if(!r.ok){alert(j.error||r.status);return}location.reload()}
 function resolveCard(id){const reason=prompt('写一句处理结果','已处理');if(reason)act(id,'resolve',{reason})}
+function filterInbox(status){
+  let shown=0;
+  const items=document.querySelectorAll('[data-inbox-status]');
+  items.forEach(el=>{
+    const show=status==='all'||el.dataset.inboxStatus===status;
+    el.hidden=!show;if(show)shown++;
+  });
+  document.querySelectorAll('[data-inbox-filter]').forEach(btn=>{
+    const active=btn.dataset.inboxFilter===status;
+    btn.classList.toggle('active',active);
+    btn.setAttribute('aria-pressed',String(active));
+  });
+  const note=document.getElementById('inbox-filter-note');
+  if(note)note.textContent=status==='all'
+    ?'显示全部 '+items.length+' 件，点上面的标签按状态筛选'
+    :'显示 '+shown+' / '+items.length+' 件，点「全部」看所有状态';
+  const empty=document.getElementById('inbox-filter-empty');
+  if(empty)empty.hidden=shown!==0;
+}
+document.querySelectorAll('[data-inbox-filter]').forEach(btn=>btn.addEventListener('click',()=>filterInbox(btn.dataset.inboxFilter)));
 </script></body></html>`;
 }
 http.createServer(async (req, res) => {
