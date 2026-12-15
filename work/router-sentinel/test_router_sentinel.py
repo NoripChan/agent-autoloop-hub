@@ -156,4 +156,23 @@ sentinel.process_decision_answer("mini", "Mini", st,
                                  claims, now=2000)
 assert st["pending_muse"]["decision"] == "批准重启，顺便查硬盘线"
 
+
+# --- third Muse (2026-12-15): escalation + decision routing ---
+assert "muse-noripchan4" in sentinel.ASSIGNEES
+assert "muse-noripchan4" in claim.ASSIGNEES
+st = mini_state(pending_muse=None, bad_streak=99, bad_since=1)
+ask = sentinel.escalation_ask("mini", "Mini", st, ["磁盘满"], now=5000)
+assert ask["options"][-1] == "交给第三台 Muse 处理"
+assert ask["options"][3] == "交给同事 Muse 处理"
+st = mini_state()
+note, notice = sentinel.process_answer("Mini", st, 4, 777, now=5000)
+assert st["pending_muse"]["assignee"] == "muse-noripchan4"
+assert "第三台" in notice["title"]
+opts = sentinel.default_decision_options("colleague-muse")
+assert len(opts) == 5 and "第三台" in opts[4] and "Muse（本机）" in opts[1]
+claims = seed(); st = mini_state()
+sentinel.process_decision_answer("mini", "Mini", st, answer(choice=4),
+                                 claims, now=2000)
+assert st["pending_muse"]["assignee"] == "muse-noripchan4"
+
 print("ALL TESTS PASSED")

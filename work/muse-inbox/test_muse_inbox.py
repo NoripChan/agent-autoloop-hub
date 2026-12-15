@@ -156,5 +156,47 @@ class MuseInboxDecisionTest(unittest.TestCase):
         self.assertNotIn("```agent-autoloop", out)
 
 
+
+    def test_site_down_patrol_event_enqueues_for_any_muse(self):
+        self.context.write_text(json.dumps({
+            "events": [{
+                "id": 55979, "type": "site.down",
+                "source": "website-watch-diaper", "subject": "diaper",
+                "summary": "网站巡检发现异常",
+                "detail": "连接、读取失败或超过 20 秒未完成",
+                "link": "https://huasen-diaper.noripchan.dpdns.org/",
+            }],
+            "answers": [],
+        }, ensure_ascii=False))
+        out = self.run_cli("enqueue-from-context").stdout
+        self.assertIn("已投递", out)
+        tasks = json.loads(self.store.read_text())["tasks"]
+        self.assertEqual(len(tasks), 1)
+        task = next(iter(tasks.values()))
+        self.assertEqual(task["assignee"], "any")
+        self.assertIn("纸尿裤站", task["title"])
+        self.assertIn("不要把这件巡检活转派给其他 AI Agent", task["detail"])
+        # redelivery of the same event is idempotent
+        out2 = self.run_cli("enqueue-from-context").stdout
+        self.assertIn("重复投递已忽略", out2)
+        self.assertEqual(len(json.loads(self.store.read_text())["tasks"]), 1)
+
+    def test_p0_patrol_event_enqueues_for_any_muse_not_agy(self):
+        self.context.write_text(json.dumps({
+            "events": [{
+                "id": "evt-p0-1", "type": "fault.p0", "source": "fault-watch",
+                "subject": "oracle-new", "summary": "P0 故障",
+                "detail": "docker 容器退出",
+            }],
+            "answers": [],
+        }, ensure_ascii=False))
+        self.run_cli("enqueue-from-context")
+        tasks = json.loads(self.store.read_text())["tasks"]
+        task = next(iter(tasks.values()))
+        self.assertEqual(task["assignee"], "any")
+        self.assertIn("P0 故障排查", task["title"])
+        self.assertIn("docker 容器退出", task["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

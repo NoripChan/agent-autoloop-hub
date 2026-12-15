@@ -101,6 +101,49 @@ def cmd_enqueue(args):
     return emit({"ok": True, "created": created, "task": task})
 
 
+PATROL_SITE_NAMES = {"diaper": "纸尿裤站", "shoe": "鞋材站"}
+
+
+def patrol_task(ev):
+    """Map a patrol anomaly event to an inbox task for any Muse.
+
+    Returns (task_id, title, detail, created_by) or None when the event is
+    not a patrol anomaly. Idempotent: the hub event id/key seeds the task
+    id, so a redelivered event does not create a second task.
+    """
+    etype = str(ev.get("type", ""))
+    source = str(ev.get("source", ""))
+    subject = str(ev.get("subject", ""))
+    summary = str(ev.get("summary", ""))
+    detail = str(ev.get("detail", ""))
+    link = str(ev.get("link", ""))
+    seed = str(ev.get("id") or ev.get("key") or "")
+    instructions = (
+        "排查要求：先只读核实当前状态（站点/主机现在是否已恢复、异常是否"
+        "仍在），以实测为准；已恢复就回写 done 说明是短暂抖动还是已自恢复；"
+        "仍异常就查清原因。重启、改生产配置、删数据、停服等动作先回写 "
+        "needs-decision 并带 2-5 个 --option 等用户批准，不要自行动手。"
+        "不要把这件巡检活转派给其他 AI Agent（agy/codex 等），只在三台 "
+        "Muse 之间处理。")
+    if etype == "site.down" and source.startswith("website-watch"):
+        name = PATROL_SITE_NAMES.get(subject, subject or "网站")
+        title = f"网站巡检异常排查：{name}暂时无法正常访问"
+        body = (f"自动巡检（每 5 分钟零 token 脚本探活）发现{name}异常，"
+                f"按用户 2026-12-15 规则派给 Muse 同事排查。\n"
+                f"巡检结论：{summary}；{detail}\n地址：{link}\n{instructions}")
+        return (f"patrol-site-{subject}-{seed}"[:120] if seed else new_id(),
+                title, body, source)
+    if etype == "fault.p0":
+        title = f"P0 故障排查：{subject or '主机巡视异常'}"
+        body = (f"主机巡视上报 P0 故障，按用户 2026-12-15 规则派给 Muse "
+                f"同事排查（不再派 agy 等其他 AI Agent）。\n"
+                f"{summary}\n{detail}\n{instructions}"
+                f"核实顺序参考：容器是否活着（docker ps）、关键容器日志最后 "
+                f"50 行、磁盘和内存、站内地址是否 200、数据库探针 SELECT 1。")
+        return (f"patrol-p0-{seed}"[:120] if seed else new_id(),
+                title, body, source or "fault-watch")
+    return None
+
 def cmd_enqueue_from_context(args):
     """Hub agent entry: read events from AGENT_AUTOLOOP_CONTEXT, enqueue,
     print receipt first line + notice card."""
@@ -114,6 +157,24 @@ def cmd_enqueue_from_context(args):
     with LockedStore() as s:
         for ev in events:
             etype = str(ev.get("type", ""))
+            # Patrol rule (2026-12-15 user): every auto/website/host patrol
+            # investigation goes to the three Muse instances (assignee=any,
+            # whoever wakes first claims it), never to another AI agent.
+            # The zero-token probe scripts only detect; Muse investigates.
+            patrol = patrol_task(ev)
+            if patrol:
+                task_id, title, detail, created_by = patrol
+                task, created = enqueue_task(
+                    s, task_id, "any", title, detail, created_by)
+                label = LABELS["any"]
+                summaries.append(
+                    f"{'已投递' if created else '重复投递已忽略'} {task['id']} 给{label}")
+                if created:
+                    notices.append({
+                        "title": f"Muse 任务已投递：{task['title']}"[:120],
+                        "text": (f"巡检异常已进投递箱，指派给{label}，"
+                                 f"谁先醒谁领取排查。\n{task['detail'][:600]}")[:900]})
+                continue
             assignee = etype.rsplit(".", 1)[-1] if etype.startswith("muse.task.") else ""
             if assignee not in ASSIGNEES | {"any"}:
                 summaries.append(f"忽略未知类型 {etype}")

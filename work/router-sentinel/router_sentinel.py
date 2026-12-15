@@ -114,10 +114,13 @@ def load_open_cards():
 def ask_title(name):
     return f"路由器故障持续未消除：{name} 要你决断"
 
-# The two Muse instances that can take a handoff. pending_muse.assignee
-# carries one of these ids; a missing assignee (pre-2026-12-14 entries)
-# means muse-outlook, the original single claimant.
-ASSIGNEES = {"muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse"}
+# The three Muse instances that can take a handoff (third added
+# 2026-12-15 by user order; the old two-only restriction is abolished).
+# pending_muse.assignee carries one of these ids; a missing assignee
+# (pre-2026-12-14 entries) means muse-outlook, the original claimant.
+ASSIGNEE_ORDER = ["muse-outlook", "colleague-muse", "muse-noripchan4"]
+ASSIGNEES = {"muse-outlook": "Muse（本机）", "colleague-muse": "同事 Muse",
+             "muse-noripchan4": "第三台 Muse"}
 
 def decision_title(name):
     return f"路由器故障需你决断：{name}"
@@ -125,17 +128,24 @@ def decision_title(name):
 def decision_transfer_title(name, assignee):
     return f"路由器故障决断已派回{ASSIGNEES.get(assignee, assignee)}：{name}"
 
+def other_assignees(assignee):
+    return [a for a in ASSIGNEE_ORDER if a != assignee]
+
 def other_assignee(assignee):
-    return "colleague-muse" if assignee == "muse-outlook" else "muse-outlook"
+    return other_assignees(assignee)[0]
 
 def default_decision_options(assignee):
     """Used when the executor wrote needs-decision without --option.
     Choice order is load-bearing: process_decision_answer maps
-    0=executor, 1=other Muse, 2=snooze, 3=mute for this default set."""
+    0=executor, 1=first other Muse, 2=snooze, 3=mute, and the second
+    other Muse is appended last (choice 4) so buttons on older
+    4-option cards keep their meaning."""
+    others = other_assignees(assignee)
     return [f"批准并交给 {ASSIGNEES.get(assignee, assignee)} 执行",
-            f"批准并改交 {ASSIGNEES[other_assignee(assignee)]} 执行",
+            f"批准并改交 {ASSIGNEES[others[0]]} 执行",
             "先不执行，继续观察（2 小时后再问）",
-            "不用管（24 小时不再提醒）"]
+            "不用管（24 小时不再提醒）",
+            f"批准并改交 {ASSIGNEES[others[1]]} 执行"]
 
 def load_claims():
     try:
@@ -241,7 +251,13 @@ def process_decision_answer(key, name, st, ans, claims, now):
             st["mute_until"] = now + MUTE_SEC
             st["pending_muse"] = None
             return f"已按你的决断不再提醒 {name} 本次故障（24 小时）", None
-        assignee = other_assignee(executor) if choice == 1 else executor
+        others = other_assignees(executor)
+        if choice == 1:
+            assignee = others[0]
+        elif choice == 4:
+            assignee = others[1]
+        else:
+            assignee = executor
     else:
         assignee = executor
     label = ASSIGNEES.get(assignee, assignee)
@@ -262,6 +278,8 @@ def process_decision_answer(key, name, st, ans, claims, now):
 def transfer_title(name, assignee="muse-outlook"):
     if assignee == "colleague-muse":
         return f"路由器故障已转交同事 Muse 处理：{name}"
+    if assignee == "muse-noripchan4":
+        return f"路由器故障已转交第三台 Muse 处理：{name}"
     return f"路由器故障已转交 Muse 处理：{name}"
 
 def resolves_for(open_cards, normal):
@@ -272,8 +290,10 @@ def resolves_for(open_cards, normal):
         for name, info in normal.items():
             titles = {f"路由器哨兵：{name} 异常", ask_title(name), decision_title(name),
                       transfer_title(name), transfer_title(name, "colleague-muse"),
+                      transfer_title(name, "muse-noripchan4"),
                       decision_transfer_title(name, "muse-outlook"),
-                      decision_transfer_title(name, "colleague-muse")}
+                      decision_transfer_title(name, "colleague-muse"),
+                      decision_transfer_title(name, "muse-noripchan4")}
             if c.get("title") in titles and isinstance(c.get("card"), int):
                 out.append({"card": c["card"],
                             "reason": f"{name} 已恢复正常，哨兵本轮核实：{info}"[:200]})
@@ -292,10 +312,11 @@ def escalation_ask(key, name, st, problems, now):
     return {"title": ask_title(name),
             "text": (f"{name} 已连续 {st['bad_streak']} 轮（约 {mins} 分钟）异常未消除："
                      + "；".join(problems))[:480],
-            # Colleague option appended last so buttons on old 3-option
-            # cards keep their meaning (1=snooze, 2=mute) if clicked later.
+            # Colleague/third options appended last so buttons on old
+            # cards keep their meaning (1=snooze, 2=mute, 3=colleague).
             "options": ["交给 Muse 处理（本机）", "继续观察（2 小时后再问）",
-                        "不用管（24 小时不再提醒）", "交给同事 Muse 处理"],
+                        "不用管（24 小时不再提醒）", "交给同事 Muse 处理",
+                        "交给第三台 Muse 处理"],
             "recommend": 0,
             "about": f"router={key} episode={st.get('bad_since')} problems={'；'.join(problems)}"[:480],
             "key": f"router-{key}-persistent"}
@@ -304,12 +325,14 @@ def process_answer(name, st, choice, card, now):
     """Apply the user's decision on an escalation card. Returns (note, notice|None).
 
     choice: 0 = hand to this Muse (muse-outlook), 1 = snooze, 2 = mute,
-    3 = hand to the colleague Muse (colleague-muse). Each Muse's hook only
-    claims tasks whose assignee matches itself, and the shared claim lock
-    (router_fault_claim.py on oracle-new) prevents double-claiming.
+    3 = colleague Muse, 4 = third Muse (muse-noripchan4, added
+    2026-12-15). Each Muse's hook only claims tasks whose assignee
+    matches itself, and the shared claim lock (router_fault_claim.py on
+    oracle-new) prevents double-claiming.
     """
-    if choice in (0, 3):
-        assignee = "muse-outlook" if choice == 0 else "colleague-muse"
+    if choice in (0, 3, 4):
+        assignee = {0: "muse-outlook", 3: "colleague-muse",
+                    4: "muse-noripchan4"}[choice]
         label = ASSIGNEES[assignee]
         st["pending_muse"] = {"ask_card": card, "at": now, "assignee": assignee,
                               "problems": st.get("last_problems", [])}
