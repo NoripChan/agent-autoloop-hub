@@ -330,6 +330,32 @@
       }
     },
     {
+      "name": "网站巡检异常派 Muse（鞋材站）",
+      "to": "muse-inbox-enqueue",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "patrol-muse-shoe",
+      "tell": "needed",
+      "when": {
+        "source": "website-watch-shoe",
+        "types": [
+          "site.down"
+        ]
+      }
+    },
+    {
+      "name": "网站巡检异常派 Muse（纸尿裤站）",
+      "to": "muse-inbox-enqueue",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "patrol-muse-diaper",
+      "tell": "needed",
+      "when": {
+        "source": "website-watch-diaper",
+        "types": [
+          "site.down"
+        ]
+      }
+    },
+    {
       "name": "AI 新闻每日全量",
       "when": {
         "cron": "30 7 * * *"
@@ -419,12 +445,11 @@
       }
     },
     {
-      "name": "P0 故障 AI 排查",
-      "to": "agy-gemini-v2ray",
-      "cwd": "/home/ubuntu",
+      "name": "P0 故障派 Muse 排查",
+      "to": "muse-inbox-enqueue",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
       "group": "fault-p0-investigate",
-      "tell": "always",
-      "prompt": "你是故障排查员，只读，不准重启、修改、删除任何东西，不准动生产。先读上下文文件里 events[0] 的 detail，那是故障的原始资料（主机、服务、时间、关键日志），以它和当前实测为准。按顺序核实：容器是不是活着（docker ps）、关键容器日志最后 50 行、磁盘和内存、站内地址是不是 200、数据库探针 SELECT 1 能不能通。输出的第一行必须是最终结论，写给看不到过程的人看，用大白话，不写开场白，不写“现在了解了”“开始核实”这类过程句，核实过程写在结论后面。第一行这样写：查出原因、确认是误报、确认已自恢复、确认无需处理，都写“做完了：”加一句结论；只有查不下去才写“没跑成：”加原因。不要写“没事可做：”，否则结论卡发不出来。需要人决定才能修的，把问题写进回执的 ask 里，不要自己动手。",
+      "tell": "needed",
       "when": {
         "source": "fault-watch",
         "types": [

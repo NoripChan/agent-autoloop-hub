@@ -65,7 +65,7 @@ export function receipt(target: Target, observation: Observation, context: Conte
             {
               key: `site-${target.id}`,
               title,
-              text: "自动巡检发现异常，已交给维护 Agent 排查；恢复后会更新这张卡片。",
+              text: "自动巡检发现异常，已派给 Muse 同事排查（投递箱，任一 Muse 领取）；恢复后会更新这张卡片。",
             },
           ],
         }),

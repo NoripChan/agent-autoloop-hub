@@ -10,7 +10,7 @@ ROUTER_FAULT_CLAIMS_FILE for tests), guarded by an flock on the sibling
 .lock file; writes are atomic (tmp file + os.replace), mode 600.
 
 Commands (all print one JSON object):
-  try-claim --card N --assignee muse-outlook|colleague-muse [--router r2d|mini] [--ttl 7200]
+  try-claim --card N --assignee muse-outlook|colleague-muse|muse-noripchan4 [--router r2d|mini] [--ttl 7200]
   complete  --card N --assignee X --status done|needs-decision [--outcome TEXT]
             [--option TEXT ...] [--recommend N]   (needs-decision only;
             the sentinel turns these into a hub decision card for the user)
@@ -21,7 +21,7 @@ Commands (all print one JSON object):
 import argparse, fcntl, json, os, sys, time
 from pathlib import Path
 
-ASSIGNEES = {"muse-outlook", "colleague-muse"}
+ASSIGNEES = {"muse-outlook", "colleague-muse", "muse-noripchan4"}
 DEFAULT_TTL = 7200  # claimed older than this may be taken over (worker died)
 
 
