@@ -277,16 +277,6 @@
         "notify-from-context"
       ],
       "access": "edit"
-    },
-    "cf-usage-check": {
-      "name": "Cloudflare用量检查",
-      "worker": "v2ray",
-      "use": "command",
-      "command": [
-        "/usr/bin/python3",
-        "/home/ubuntu/.agent-autoloop/work/cf-usage/cf_usage_check.py"
-      ],
-      "access": "read"
     }
   },
   "channels": {
@@ -656,16 +646,6 @@
           "muse.task.decision-needed"
         ]
       }
-    },
-    {
-      "name": "Cloudflare用量告警",
-      "when": {
-        "cron": "7,37 * * * *"
-      },
-      "to": "cf-usage-check",
-      "cwd": "/home/ubuntu/.agent-autoloop/work/cf-usage",
-      "group": "cf-usage",
-      "tell": "needed"
     }
   ],
   "elsewhere": [
