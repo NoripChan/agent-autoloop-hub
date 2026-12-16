@@ -17,9 +17,17 @@ ENVF = HOME / ".ai_ops/.env"
 KEYWORD = re.compile(r"error|failed|failure|denied|panic|segfault|out of memory|"
                      r"i/o error|read-only file system|no space left|authentication failure|"
                      r"USB disconnect|Remounting filesystem read-only|critical target error", re.I)
-# STUN: Xiaomi filetunnel NAT probe to stun.miwifi.com, fails behind double NAT; cloud noise, user-approved whitelist 2026-12-14
-# uaq-agent: Xiaomi plugin task agent daily top-urls fetch returns empty; service disabled on R2D + whitelist user-approved 2026-12-16
-NOISE = re.compile(r"datacenter|callMiServer|STUN test failed|stun\.miwifi\.com|uaq-agent", re.I)
+# Xiaomi cloud-component noise, filtered by component not keyword
+# (governance user-approved 2026-12-16 after STUN 12-14, uaq-agent and
+# PPOC/mald MQTT false alarms on 12-16; all three services also disabled
+# on R2D). HARD hits below always alarm, even from a noise component,
+# so this filter can never swallow a real fault.
+NOISE = re.compile(r"datacenter|callMiServer|STUN test failed|stun\.miwifi\.com|"
+                   r"uaq-agent|PPOC/mald|messagingagent|PPOC/tunnelserver|filetunnel", re.I)
+HARD = re.compile(r"authentication failure|USB disconnect|read-only|"
+                  r"Remounting filesystem read-only|critical target error|i/o error|"
+                  r"panic|segfault|out of memory|no space left", re.I)
+LOWCONF = 0.6   # Jev warning below this, single unique line: hold one round
 DISK_MIN_MB = 10
 ASK_AFTER_STREAK = 3      # consecutive abnormal rounds (~15 min) before a decision card
 SNOOZE_SEC = 2 * 3600     # "继续观察": ask again after 2h if still bad
@@ -63,6 +71,56 @@ def tail_after(lines, cursor):
         return lines[lines.index(cursor) + 1:]
     return [] if cursor else lines[-50:]
 
+
+def is_log_hit(line):
+    """Keyword hit unless Xiaomi cloud-component noise; HARD always hits."""
+    return bool(KEYWORD.search(line) and (HARD.search(line) or not NOISE.search(line)))
+
+_TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d|[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d)")
+
+def fold_hits(hits):
+    """Collapse a buffered batch flush before Jev grading.
+
+    mald flushed 47 buffered lines in one second on 2026-12-16 (21 error
+    hits covering ~15h), and the sheer count pushed Jev to 0.97. Dedupe
+    digit-normalised lines and cap representatives per timestamp second,
+    so Jev judges content, not volume.
+    """
+    seen, per_ts, out = set(), {}, []
+    for h in hits:
+        norm = re.sub(r"\d+", "#", h)
+        if norm in seen:
+            continue
+        m = _TS.match(h)
+        ts = m.group(1) if m else ""
+        if ts and per_ts.get(ts, 0) >= 3:
+            continue
+        seen.add(norm)
+        per_ts[ts] = per_ts.get(ts, 0) + 1
+        out.append(h)
+    return out
+
+def classify_log_hits(hits, g, st):
+    """(problem, info) for graded log hits; g = jev_grade result or None.
+
+    A lone low-confidence warning is held for one round (uaq-agent 0.53
+    on 2026-12-16 self-cleared); a second consecutive round escalates.
+    """
+    folded = fold_hits(hits)
+    count = f"{len(hits)} 条" + (f"（折叠后 {len(folded)} 类）" if len(folded) < len(hits) else "")
+    if g is None:
+        return f"日志新增 {count}异常关键词（Jev 不可用，已降级），如：{hits[0][:160]}", None
+    if g[0] == "noise":
+        st["lowconf_streak"] = 0
+        return None, f"Jev 判噪声 {count}（置信 {g[1]:.2f}）"
+    if g[0] == "warning" and g[1] < LOWCONF and len(folded) == 1:
+        st["lowconf_streak"] = st.get("lowconf_streak", 0) + 1
+        if st["lowconf_streak"] < 2:
+            return None, f"Jev 临界警告置信 {g[1]:.2f} 单条，先观察一轮不发卡：{hits[0][:120]}"
+    st["lowconf_streak"] = 0
+    grade = "严重" if g[0] == "critical" else "警告"
+    return f"日志异常 Jev 定级{grade}（置信 {g[1]:.2f}）{count}，如：{hits[0][:160]}", None
+
 def jev_grade(env, hits):
     key = env.get("TYPESAFE_API_KEY", "")
     if not key:
@@ -70,7 +128,7 @@ def jev_grade(env, hits):
     body = {"model": "jev-latest",
             "state": {"log_lines": [h[:200] for h in hits[:20]]},
             "questions": {"grade": {"type": "choice",
-                "instructions": "给路由器日志异常行定级。例行云噪声、局域网一两次登录失败=噪声；"
+                "instructions": "给路由器日志异常行定级。同秒批量出现的行可能是缓冲日志攒批刷出（实际跨数小时），按内容不按条数判断。例行云噪声、局域网一两次登录失败=噪声；"
                                 "反复登录失败、服务反复报错=警告；入侵迹象、OOM、panic、磁盘耗尽、只读文件系统=严重。",
                 "criteria": {"noise": "噪声，无需告警", "warning": "警告，需要提醒",
                              "critical": "严重，立即告警"}}}}
@@ -395,16 +453,15 @@ def check_router(key, r, st, env):
     new = tail_after(lines, st.get("last_line", ""))
     if lines:
         st["last_line"] = lines[-1]
-    hits = [l for l in new if KEYWORD.search(l) and not NOISE.search(l)]
+    hits = [l for l in new if is_log_hit(l)]
     if hits:
-        g = jev_grade(env, hits)
-        if g is None:
-            problems.append(f"日志新增 {len(hits)} 条异常关键词（Jev 不可用，已降级），如：{hits[0][:160]}")
-        elif g[0] == "noise":
-            info.append(f"Jev 判噪声 {len(hits)} 条（置信 {g[1]:.2f}）")
-        else:
-            grade = "严重" if g[0] == "critical" else "警告"
-            problems.append(f"日志异常 Jev 定级{grade}（置信 {g[1]:.2f}）{len(hits)} 条，如：{hits[0][:160]}")
+        problem, note = classify_log_hits(hits, jev_grade(env, fold_hits(hits)), st)
+        if problem:
+            problems.append(problem)
+        if note:
+            info.append(note)
+    else:
+        st["lowconf_streak"] = 0
     if key == "mini":
         if not [l for l in sec.get("PROBE", []) if l.strip().isdigit()]:
             problems.append("cf-probe 探针未运行（监控面板会显示 OFFLINE）")
