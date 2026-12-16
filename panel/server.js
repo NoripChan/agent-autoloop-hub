@@ -1163,9 +1163,16 @@ async function act(id, action, body) {
 function toggleBody(btn) {
   const wrap = btn.closest('.card-body-wrap');
   if (!wrap) return;
+  const beforeTop = btn.getBoundingClientRect().top;
   const collapsed = wrap.classList.toggle('is-collapsed');
   btn.setAttribute('aria-expanded', String(!collapsed));
   btn.textContent = collapsed ? btn.dataset.expandLabel : btn.dataset.collapseLabel;
+  if (collapsed) {
+    // 收起后卡片变矮、下面内容顶上来，浏览器保持原 scrollY 会把视窗甩到别的卡片；
+    // 把滚动位置补回按钮上移的距离，让按钮和它下面的内容停在原地，视窗仍在这张卡片。
+    const delta = btn.getBoundingClientRect().top - beforeTop;
+    if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
+  }
 }
 function resolveCard(id) {
   const reason = prompt('写一句处理结果', '已处理');
