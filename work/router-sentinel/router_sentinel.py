@@ -18,7 +18,8 @@ KEYWORD = re.compile(r"error|failed|failure|denied|panic|segfault|out of memory|
                      r"i/o error|read-only file system|no space left|authentication failure|"
                      r"USB disconnect|Remounting filesystem read-only|critical target error", re.I)
 # STUN: Xiaomi filetunnel NAT probe to stun.miwifi.com, fails behind double NAT; cloud noise, user-approved whitelist 2026-12-14
-NOISE = re.compile(r"datacenter|callMiServer|STUN test failed|stun\.miwifi\.com", re.I)
+# uaq-agent: Xiaomi plugin task agent daily top-urls fetch returns empty; service disabled on R2D + whitelist user-approved 2026-12-16
+NOISE = re.compile(r"datacenter|callMiServer|STUN test failed|stun\.miwifi\.com|uaq-agent", re.I)
 DISK_MIN_MB = 10
 ASK_AFTER_STREAK = 3      # consecutive abnormal rounds (~15 min) before a decision card
 SNOOZE_SEC = 2 * 3600     # "继续观察": ask again after 2h if still bad
