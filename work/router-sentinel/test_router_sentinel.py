@@ -176,3 +176,60 @@ sentinel.process_decision_answer("mini", "Mini", st, answer(choice=4),
 assert st["pending_muse"]["assignee"] == "muse-noripchan4"
 
 print("ALL TESTS PASSED")
+
+
+# --- noise governance 2026-12-16: component filter, batch fold, low-conf hold ---
+# Three real false alarms must not hit; same-day true positives must.
+assert not sentinel.is_log_hit(
+    "2026-12-14T16:30:57+08:00 (none) PPOC/tunnelserver[1068]: STUN test failed")
+assert not sentinel.is_log_hit(
+    "2026-12-16T18:26:34+08:00 (none) /usr/sbin/uaq-agent: ctask_update_cb(369): "
+    "get top-urls to popen failed or download empty task")
+assert not sentinel.is_log_hit(
+    "2026-12-16T19:37:51+08:00 (none) PPOC/mald[1068]: [MQTT ERROR 1797366287 "
+    "/ma_mqtt_client.c:512]: Broker disconnected: The connection was lost.")
+assert not sentinel.is_log_hit(
+    "2026-12-16T19:37:51+08:00 (none) PPOC/mald[1068]: [MQTT ERROR 1797413555 "
+    "/ma_get_server_config_task.c:56]: Unable to request server config: "
+    "Failed connect to api.miwifi.com:80")
+for hard in ("dropbear[1]: authentication failure for root",
+             "kernel: USB disconnect, device number 2",
+             "EXT4-fs (loop0): Remounting filesystem read-only",
+             "kernel: critical target error, sector 1409256",
+             "kernel: Buffer I/O error on dev sda1",
+             # HARD wins even inside a noise component line
+             "PPOC/mald[1068]: authentication failure error"):
+    assert sentinel.is_log_hit(hard), hard
+
+# Buffered batch flush: 21 mald-style lines, one timestamp, folds small.
+batch = []
+for i in range(7):
+    batch.append(f"2026-12-16T19:37:51+08:00 (none) svc: Broker disconnected {1000+i} error")
+    batch.append(f"2026-12-16T19:37:51+08:00 (none) svc: VAS config saved error {2000+i}")
+    batch.append(f"2026-12-16T19:37:51+08:00 (none) svc: connection lost error {3000+i}")
+folded = sentinel.fold_hits(batch)
+assert len(batch) == 21 and len(folded) <= 3, folded
+# Distinct timestamps are not capped away.
+modes = ["alpha", "bravo", "charlie", "delta", "echo",
+         "foxtrot", "golf", "hotel", "india", "juliet"]
+spread = [f"2026-12-16T19:{m:02d}:00+08:00 (none) svc: {modes[m]} failure"
+          for m in range(10)]
+assert len(sentinel.fold_hits(spread)) == 10
+
+# Low-confidence single warning: held one round, escalates on repeat.
+st = {}
+prob, note = sentinel.classify_log_hits(["x failed"], ("warning", 0.53), st)
+assert prob is None and note and st["lowconf_streak"] == 1
+prob, note = sentinel.classify_log_hits(["x failed again"], ("warning", 0.53), st)
+assert prob and st["lowconf_streak"] == 0
+# Critical never held; noise and degraded paths unchanged.
+prob, _ = sentinel.classify_log_hits(["x failed"], ("critical", 0.4), {})
+assert prob
+prob, note = sentinel.classify_log_hits(["x failed"], ("noise", 0.97), {})
+assert prob is None and note
+prob, _ = sentinel.classify_log_hits(["x failed"], None, {})
+assert prob and "降级" in prob
+# Batch problem text reports folded count.
+prob, _ = sentinel.classify_log_hits(batch, ("warning", 0.97), {})
+assert "21 条" in prob and "折叠后" in prob, prob
+print("noise governance tests ok")
