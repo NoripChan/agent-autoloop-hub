@@ -67,6 +67,20 @@ function badgeHtml(text, tone) {
   return `<span class="badge ${tone}"><span class="dot" aria-hidden="true"></span><span>${esc(text)}</span></span>`;
 }
 
+// 卡片正文全文显示：不再用固定高度内滚动框（手机上看不出能滚、像被截断）。
+// 长文默认展开全文，只给一个可收起的按钮；短文直接全文。
+function bodyHtml(text) {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return "";
+  const long = raw.length > 600 || raw.split("\n").length > 14;
+  if (!long) return `<pre class="card-body">${esc(raw)}</pre>`;
+  const label = `全文 · 共 ${raw.length} 字`;
+  return `<div class="card-body-wrap"><pre class="card-body">${esc(raw)}</pre>`
+    + `<button type="button" class="btn btn-ghost body-toggle" aria-expanded="true"`
+    + ` data-expand-label="展开${label}" data-collapse-label="收起${label}"`
+    + ` onclick="toggleBody(this)">收起${label}</button></div>`;
+}
+
 function cardHtml(c, mode) {
   const isNumericId = /^\d+$/.test(String(c.id ?? ""));
   const cid = isNumericId ? String(c.id) : esc(c.id);
@@ -111,7 +125,7 @@ function cardHtml(c, mode) {
     ${timeText ? `<span class="meta-time">${ICONS.clock}<span>${esc(timeText)}</span></span>` : ""}
   </div>
 </header>
-<pre class="card-body">${esc(c.text)}</pre>${choice}${result}${actionsRow}${answerText}
+${bodyHtml(c.text)}${choice}${result}${actionsRow}${answerText}
 </article>`;
 }
 
@@ -239,9 +253,7 @@ function museInboxHtml() {
     const tone = statusTone(st);
     const statusText = statusLabels[st] ? statusLabels[st] + "（" + st + "）" : (st || "未知");
     const detailRaw = t.detail ? String(t.detail) : "";
-    const detailText = detailRaw ? detailRaw.slice(0, 300) + (detailRaw.length > 300 ? "…" : "") : "";
     const outcomeRaw = t.outcome ? String(t.outcome) : "";
-    const outcomeText = outcomeRaw ? outcomeRaw.slice(0, 300) + (outcomeRaw.length > 300 ? "…" : "") : "";
 
     return `<article class="card inbox-card ${tone}" data-inbox-status="${esc(st)}">
 <header class="card-head">
@@ -259,8 +271,8 @@ function museInboxHtml() {
   ${t.claimed_by ? `<span class="meta-pill">领取：${esc(who)}</span>` : ""}
   ${t.created_by ? `<span class="meta-pill">投递：${esc(t.created_by)}</span>` : ""}
 </div>
-${detailText ? `<pre class="card-body">${esc(detailText)}</pre>` : ""}
-${outcomeText ? `<div class="result">${ICONS.check}<span><b>结果：</b>${esc(outcomeText)}</span></div>` : ""}
+${bodyHtml(detailRaw)}
+${outcomeRaw ? `<div class="result">${ICONS.check}<span><b>结果：</b>${esc(outcomeRaw)}</span></div>` : ""}
 </article>`;
   }).join("");
 
@@ -297,7 +309,7 @@ async function page() {
     ${timeText ? `<span class="meta-time">${ICONS.clock}<span>${esc(timeText)}</span></span>` : ""}
   </div>
 </header>
-<pre class="card-body">${esc(r.summary || r.error || "执行中…")}</pre>
+${bodyHtml(r.summary || r.error || "执行中…")}
 </article>`;
   }).join("") || '<p class="empty">暂无派活任务</p>';
 
@@ -787,10 +799,19 @@ pre.card-body {
   font-size: 13.5px;
   line-height: 1.6;
   color: var(--text-secondary);
-  max-height: 280px;
-  overflow: auto;
 }
 pre.card-body:empty { display: none; }
+.card-body-wrap.is-collapsed pre.card-body {
+  max-height: 220px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent);
+  mask-image: linear-gradient(to bottom, #000 72%, transparent);
+}
+.body-toggle {
+  margin-top: 8px;
+  min-height: 36px;
+  font-size: 13px;
+}
 
 .result {
   display: flex;
@@ -1138,6 +1159,13 @@ async function act(id, action, body) {
   } finally {
     document.body.classList.remove('is-busy');
   }
+}
+function toggleBody(btn) {
+  const wrap = btn.closest('.card-body-wrap');
+  if (!wrap) return;
+  const collapsed = wrap.classList.toggle('is-collapsed');
+  btn.setAttribute('aria-expanded', String(!collapsed));
+  btn.textContent = collapsed ? btn.dataset.expandLabel : btn.dataset.collapseLabel;
 }
 function resolveCard(id) {
   const reason = prompt('写一句处理结果', '已处理');
