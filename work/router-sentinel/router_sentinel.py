@@ -35,6 +35,17 @@ MUTE_SEC = 24 * 3600      # "不用管": no notices/asks for this router for 24h
 # Mac mini DMZ temporary test, user-approved 2026-12-14; allow ONLY public
 # 22 with an OpenSSH banner until 2026-12-21 09:00 Asia/Shanghai, then alarm again.
 DMZ_ALLOW_UNTIL = 1797814800
+# Xiaomi telemetry/monitoring services user ordered stopped on R2D
+# 2026-12-17 (items 1-17 + autostart-only group). R2D guard script
+# /data/telemetry-guard/guard.sh kills them within a minute and logs to
+# guard.log; sentinel cards via hub if they ever resurrect (guard log
+# new lines) or are found running (guard itself dead).
+BANNED_R2D_PROCS = ("datacenter himan hiapk2 plugincenter pluginTaskmonitor "
+                    "statisticsservice securitypage smartcontroller rmonitor rule_mgr "
+                    "http_dpi web_filter_record iwevent netapi xqbc trafficd uaq-agent "
+                    "messagingagent tunnelserver stunserver eventservice ustackd "
+                    "cachecenter indexservice mediaservice ad_filter_client sec_clt "
+                    "wrsst StatPoints")
 
 ROUTERS = {
     "r2d": dict(name="R2D", host="mi-router-r2d-22.noripchan.dpdns.org", user="root",
@@ -407,6 +418,35 @@ def process_answer(name, st, choice, card, now):
     st["pending_muse"] = None
     return f"已按你的决断不再提醒 {name} 本次故障（24 小时）", None
 
+def parse_telemetry(sec, st):
+    """Problems if stopped Xiaomi telemetry services resurrect on R2D.
+
+    sec BANNED: one running banned process name per line.
+    sec GUARDLOG: tail of /data/telemetry-guard/guard.log. First sight
+    only sets the cursor (baseline, no card for history); new guard
+    action lines after that mean something was pulled back up and the
+    guard had to kill/remove it again.
+    """
+    problems = []
+    banned = sorted({ln.strip() for ln in sec.get("BANNED", []) if ln.strip()})
+    if banned:
+        problems.append("小米监控服务正在运行（应已停用，guard 可能已失效）："
+                        + "、".join(banned))
+    glines = [ln for ln in sec.get("GUARDLOG", []) if ln.strip()]
+    if "guard_last_line" not in st:
+        st["guard_last_line"] = glines[-1] if glines else ""
+    else:
+        gnew = tail_after(glines, st["guard_last_line"])
+        if glines:
+            st["guard_last_line"] = glines[-1]
+        actions = [ln for ln in gnew
+                   if re.search(r"killed|removed autostart|uci .*enabled|removed banned cron", ln)]
+        if actions:
+            problems.append(f"小米监控服务被自动拉起，guard 已拦截 {len(actions)} 次，"
+                            f"如：{actions[0][-140:]}")
+    return problems
+
+
 def check_router(key, r, st, env):
     problems, info = [], []
     disks = " ".join(r["disks"])
@@ -415,7 +455,13 @@ def check_router(key, r, st, env):
         extra = ("echo ---F2B---; /opt/bin/fail2ban-client -s /data/fail2ban/fail2ban.sock status dropbear 2>&1; "
                  "echo ---F2BLOG---; tail -n 200 /userdisk/data/fail2ban-log/fail2ban.log 2>/dev/null; "
                  "echo ---DROPLOG---; tail -n 100 /data/usr/log/dropbear.log 2>/dev/null; "
-                 "echo ---PUBIP---; curl -s -m 8 http://ip.3322.net; echo")
+                 "echo ---PUBIP---; curl -s -m 8 http://ip.3322.net; echo; "
+                 "echo ---GUARDLOG---; tail -n 50 /data/telemetry-guard/guard.log 2>/dev/null; "
+                 "echo ---BANNED---; "
+                 f"for p in {BANNED_R2D_PROCS}; do pidof $p >/dev/null 2>&1 && echo $p; done; "
+                 "for d in /proc/[0-9]*; do cmd=$(tr '\\0' ' ' < $d/cmdline 2>/dev/null); "
+                 "case \"$cmd\" in 'ash -c'*) ;; *ccgame_service*) echo ccgame_service;; "
+                 "*stat_points.helper*) echo stat_points;; *'/usr/sbin/oui'*) echo oui;; esac; done")
     # mini flashless since 2026-12-17: no USB disk, cf-probe retired,
     # so no /opt or probe checks for mini.
     cmd = (f"echo ---UPTIME---; cat /proc/uptime; echo ---DF---; df -m {disks} 2>/dev/null; "
@@ -487,6 +533,8 @@ def check_router(key, r, st, env):
         for l in sec.get("PUBIP", []):
             if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", l.strip()):
                 pubip = l.strip()
+    if key == "r2d":
+        problems.extend(parse_telemetry(sec, st))
     return problems, info, pubip
 
 
