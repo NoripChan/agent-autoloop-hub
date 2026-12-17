@@ -233,3 +233,23 @@ assert prob and "降级" in prob
 prob, _ = sentinel.classify_log_hits(batch, ("warning", 0.97), {})
 assert "21 条" in prob and "折叠后" in prob, prob
 print("noise governance tests ok")
+
+
+# --- telemetry guard monitor: baseline, resurrection, running banned ---
+st = {}
+assert sentinel.parse_telemetry({"GUARDLOG": ["2026-12-17 23:00:00 killed datacenter (111)"],
+                                 "BANNED": []}, st) == [], st
+assert st["guard_last_line"].endswith("(111)")
+probs = sentinel.parse_telemetry(
+    {"GUARDLOG": ["2026-12-17 23:00:00 killed datacenter (111)",
+                  "2026-12-18 08:00:01 killed himan (222)",
+                  "2026-12-18 08:00:01 removed autostart link S80himan.sh"],
+     "BANNED": []}, st)
+assert len(probs) == 1 and "被自动拉起" in probs[0] and "2 次" in probs[0], probs
+# same lines again: cursor moved, no repeat card
+assert sentinel.parse_telemetry(
+    {"GUARDLOG": ["2026-12-18 08:00:01 removed autostart link S80himan.sh"],
+     "BANNED": []}, st) == []
+probs = sentinel.parse_telemetry({"GUARDLOG": [], "BANNED": ["datacenter", "himan", "datacenter"]}, st)
+assert len(probs) == 1 and "正在运行" in probs[0] and "datacenter" in probs[0], probs
+print("telemetry guard tests OK")
