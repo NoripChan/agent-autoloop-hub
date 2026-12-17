@@ -42,7 +42,7 @@ ROUTERS = {
                 disks=["/", "/data"], f2b=True),
     "mini": dict(name="Mini", host="router-mini-ssh.noripchan.dpdns.org", user="admin",
                  key=str(HOME / "Ops/keys/xioami-router-mini-ssh-key/id_rsa_192.168.31.222"),
-                 log="/tmp/syslog.log", disks=["/tmp", "/opt"], f2b=False),
+                 log="/tmp/syslog.log", disks=["/tmp"], f2b=False),
 }
 
 def load_env():
@@ -416,9 +416,8 @@ def check_router(key, r, st, env):
                  "echo ---F2BLOG---; tail -n 200 /userdisk/data/fail2ban-log/fail2ban.log 2>/dev/null; "
                  "echo ---DROPLOG---; tail -n 100 /data/usr/log/dropbear.log 2>/dev/null; "
                  "echo ---PUBIP---; curl -s -m 8 http://ip.3322.net; echo")
-    if key == "mini":
-        extra = ("echo ---PROBE---; pidof cf-probe; "
-                 "echo ---OPTRO---; mount | grep ' on /opt '")
+    # mini flashless since 2026-12-17: no USB disk, cf-probe retired,
+    # so no /opt or probe checks for mini.
     cmd = (f"echo ---UPTIME---; cat /proc/uptime; echo ---DF---; df -m {disks} 2>/dev/null; "
            f"echo ---LOG---; tail -n 300 {r['log']} 2>/dev/null; {extra}")
     try:
@@ -462,13 +461,6 @@ def check_router(key, r, st, env):
             info.append(note)
     else:
         st["lowconf_streak"] = 0
-    if key == "mini":
-        if not [l for l in sec.get("PROBE", []) if l.strip().isdigit()]:
-            problems.append("cf-probe 探针未运行（监控面板会显示 OFFLINE）")
-        else:
-            info.append("cf-probe 在跑")
-        if "(ro," in " ".join(sec.get("OPTRO", [])):
-            problems.append("/opt 已只读挂载（USB 硬盘掉线或文件系统错误）")
     pubip = None
     if r["f2b"]:
         m = re.search(r"Currently banned:\s*(\d+)", "\n".join(sec.get("F2B", [])))
