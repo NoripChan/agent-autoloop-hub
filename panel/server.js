@@ -1039,6 +1039,46 @@ button.chip.active .chip-count {
   font-size: 13px;
 }
 
+/* 右下角圆形浮动按钮：固定在视窗右下端，点按平滑回到顶部 */
+.back-to-top {
+  position: fixed;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(18px, env(safe-area-inset-bottom));
+  z-index: 1000;
+  width: 60px;
+  height: 60px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--accent-soft-border);
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.15;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+.back-to-top svg { width: 15px; height: 15px; margin-bottom: 1px; }
+.back-to-top:hover { background: var(--accent-hover); }
+.back-to-top:active { transform: scale(0.96); }
+.back-to-top:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
+@media (max-width: 600px) {
+  .back-to-top {
+    right: max(14px, env(safe-area-inset-right));
+    bottom: max(14px, env(safe-area-inset-bottom));
+    width: 56px;
+    height: 56px;
+  }
+}
+
 [hidden] { display: none !important; }
 
 @media (max-width: 960px) {
@@ -1139,6 +1179,7 @@ button.chip.active .chip-count {
     </section>
   </div>
 </main>
+<button type="button" class="back-to-top" id="back-to-top" aria-label="回到顶部" title="回到顶部"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg><span>回到</span><span>顶部</span></button>
 <script>
 async function act(id, action, body) {
   document.body.classList.add('is-busy');
@@ -1228,6 +1269,10 @@ function filterInbox(status) {
 }
 document.querySelectorAll('[data-inbox-filter]').forEach(btn => {
   btn.addEventListener('click', () => filterInbox(btn.dataset.inboxFilter));
+});
+document.getElementById('back-to-top').addEventListener('click', () => {
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
 });
 </script>
 </body>
