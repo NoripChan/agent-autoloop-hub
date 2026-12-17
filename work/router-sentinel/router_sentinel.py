@@ -444,6 +444,21 @@ def parse_telemetry(sec, st):
     return problems
 
 
+def telemetry_notice(problems):
+    """Distinct hub notice for telemetry resurrection, bypassing mute.
+
+    User ordered 2026-12-17: if stopped Xiaomi services are pulled back
+    up, card via hub -- even if R2D generic alerts are muted 24h by an
+    earlier decision card, and with its own title so hub dedupe against
+    a generic R2D card cannot swallow it.
+    """
+    hits = [x for x in problems if x.startswith("小米监控服务")]
+    if not hits:
+        return None
+    return {"title": "路由器哨兵：R2D 小米监控服务被拉起",
+            "text": "；".join(hits)[:480]}
+
+
 def check_router(key, r, st, env):
     problems, info = [], []
     disks = " ".join(r["disks"])
@@ -638,6 +653,13 @@ def main():
                 st["bad_since"] = now
             st["last_problems"] = problems
             summaries.append(f"{r['name']} 异常：{'；'.join(problems)}")
+            tnotice = telemetry_notice(problems) if key == "r2d" else None
+            if tnotice:
+                notices.append(tnotice)
+                if st.get("tg_sig") != sig:
+                    if tg_send(env, key, f"⚠️ 路由器哨兵 {r['name']} 小米监控服务被拉起\n"
+                               + "\n".join(problems)):
+                        st["tg_sig"] = sig
             if now >= st.get("mute_until", 0):
                 if st.get("tg_sig") != sig:
                     if tg_send(env, key, f"⚠️ 路由器哨兵 {r['name']} 异常\n" + "\n".join(problems)):

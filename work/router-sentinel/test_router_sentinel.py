@@ -253,3 +253,8 @@ assert sentinel.parse_telemetry(
 probs = sentinel.parse_telemetry({"GUARDLOG": [], "BANNED": ["datacenter", "himan", "datacenter"]}, st)
 assert len(probs) == 1 and "正在运行" in probs[0] and "datacenter" in probs[0], probs
 print("telemetry guard tests OK")
+
+tn = sentinel.telemetry_notice(["小米监控服务被自动拉起，guard 已拦截 2 次", "其他问题"])
+assert tn and tn["title"].endswith("小米监控服务被拉起") and "其他问题" not in tn["text"], tn
+assert sentinel.telemetry_notice(["连接失败（无输出）"]) is None
+print("telemetry notice tests OK")
