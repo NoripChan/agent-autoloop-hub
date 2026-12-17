@@ -40,12 +40,9 @@ DMZ_ALLOW_UNTIL = 1797814800
 # /data/telemetry-guard/guard.sh kills them within a minute and logs to
 # guard.log; sentinel cards via hub if they ever resurrect (guard log
 # new lines) or are found running (guard itself dead).
-BANNED_R2D_PROCS = ("datacenter himan hiapk2 plugincenter pluginTaskmonitor "
-                    "statisticsservice securitypage smartcontroller rmonitor rule_mgr "
-                    "http_dpi web_filter_record iwevent netapi xqbc trafficd uaq-agent "
-                    "messagingagent tunnelserver stunserver eventservice ustackd "
-                    "cachecenter indexservice mediaservice ad_filter_client sec_clt "
-                    "wrsst StatPoints")
+# Banned list lives in guard.sh --report: sentinel SSH command must stay
+# short, dropbear rejects long exec commands (2026-12-17: 1151 chars
+# got "exec request failed on channel 0", sentinel reported no output).
 
 ROUTERS = {
     "r2d": dict(name="R2D", host="mi-router-r2d-22.noripchan.dpdns.org", user="root",
@@ -456,12 +453,7 @@ def check_router(key, r, st, env):
                  "echo ---F2BLOG---; tail -n 200 /userdisk/data/fail2ban-log/fail2ban.log 2>/dev/null; "
                  "echo ---DROPLOG---; tail -n 100 /data/usr/log/dropbear.log 2>/dev/null; "
                  "echo ---PUBIP---; curl -s -m 8 http://ip.3322.net; echo; "
-                 "echo ---GUARDLOG---; tail -n 50 /data/telemetry-guard/guard.log 2>/dev/null; "
-                 "echo ---BANNED---; "
-                 f"for p in {BANNED_R2D_PROCS}; do pidof $p >/dev/null 2>&1 && echo $p; done; "
-                 "for d in /proc/[0-9]*; do cmd=$(tr '\\0' ' ' < $d/cmdline 2>/dev/null); "
-                 "case \"$cmd\" in 'ash -c'*) ;; *ccgame_service*) echo ccgame_service;; "
-                 "*stat_points.helper*) echo stat_points;; *'/usr/sbin/oui'*) echo oui;; esac; done")
+                 "/data/telemetry-guard/guard.sh --report")
     # mini flashless since 2026-12-17: no USB disk, cf-probe retired,
     # so no /opt or probe checks for mini.
     cmd = (f"echo ---UPTIME---; cat /proc/uptime; echo ---DF---; df -m {disks} 2>/dev/null; "
