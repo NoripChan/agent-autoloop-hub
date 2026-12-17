@@ -7,6 +7,7 @@ const PORT = Number(process.env.HUB_PANEL_PORT || 3351);
 const CONFIG_FILE = process.env.HUB_PANEL_CONFIG_FILE || "/home/ubuntu/.agent-autoloop/config.json";
 const INBOX_FILE = process.env.HUB_PANEL_INBOX_FILE || "/home/ubuntu/.agent-autoloop/work/muse-inbox/tasks.json";
 const WORKBENCH_ROOT = process.env.HUB_PANEL_WORKBENCH_ROOT || "/home/ubuntu/agent-workbench";
+const DB_FILE = process.env.HUB_PANEL_DB_FILE || "/home/ubuntu/.agent-autoloop/hub.db";
 
 const owner = () => JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")).owner;
 
@@ -46,6 +47,7 @@ const ICONS = {
   cast: svgIcon('<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>', 16),
   inbox: svgIcon('<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>', 16),
   workbench: svgIcon('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>', 16),
+  search: svgIcon('<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 16),
   recent: svgIcon('<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>', 16),
   check: svgIcon('<polyline points="20 6 9 17 4 12"/>', 14),
   warn: svgIcon('<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>', 14)
@@ -211,20 +213,8 @@ function museInboxHtml() {
   } catch {}
   tasks.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
 
-  const labels = {
-    "muse-outlook": "Muse（本机）",
-    "colleague-muse": "同事 Muse（Noripchan）",
-    "muse-noripchan4": "第三台 Muse（noripchan4）",
-    "any": "任一 Muse"
-  };
-  const statusLabels = {
-    "pending": "待领取",
-    "claimed": "处理中",
-    "done": "已完成",
-    "needs-decision": "需要决断",
-    "decided": "已决断",
-    "failed": "失败"
-  };
+  const labels = MUSE_LABELS;
+  const statusLabels = INBOX_STATUS_LABELS;
 
   const counts = {};
   for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
@@ -283,6 +273,280 @@ ${outcomeRaw ? `<div class="result">${ICONS.check}<span><b>结果：</b>${esc(ou
 
   return { count: tasks.length, html };
 }
+
+// ---- 全历史搜索（通知卡 / 决断卡 / 派单任务）----
+// 面板首页只加载未处理卡 + 最近 20 张已处理 + 最近派活，搜历史必须查全量。
+// 这里只读打开中台 hub.db 的 projections（卡片与派活运行），投递箱派单读 tasks.json，
+// 三路合并按时间倒序分页。只读连接、不写库；搜索结果不带结案/决断按钮，防误点历史卡。
+const MUSE_LABELS = {
+  "muse-outlook": "Muse（本机）",
+  "colleague-muse": "同事 Muse（Noripchan）",
+  "muse-noripchan4": "第三台 Muse（noripchan4）",
+  "any": "任一 Muse"
+};
+const INBOX_STATUS_LABELS = {
+  "pending": "待领取",
+  "claimed": "处理中",
+  "done": "已完成",
+  "needs-decision": "需要决断",
+  "decided": "已决断",
+  "failed": "失败"
+};
+const SEARCH_TYPES = ["notice", "decision", "dispatch"];
+const SEARCH_BODY_CAP = 4000;
+const SEARCH_RESULT_CAP = 2000;
+
+const capText = (s, cap) => {
+  const raw = String(s ?? "");
+  return raw.length > cap ? raw.slice(0, cap) + "\n…（搜索结果已截断，全文见原栏目/中台记录）" : raw;
+};
+const likePattern = s => "%" + String(s).replace(/[\\%_]/g, c => "\\" + c) + "%";
+
+// 接收人输入可能是中文叫法（同事/本机/第三台/任一），映射回投递箱的 assignee 代号
+function recipientAliases(recipient) {
+  const r = String(recipient || "").trim().toLowerCase();
+  if (!r) return [];
+  return Object.entries(MUSE_LABELS)
+    .filter(([id, label]) => id.toLowerCase().includes(r) || label.toLowerCase().includes(r))
+    .map(([id]) => id);
+}
+
+function searchError(message) {
+  const e = new Error(message);
+  e.statusCode = 400;
+  return e;
+}
+
+// 时间段按北京时间（Asia/Shanghai，UTC+8 无夏令时）解释。
+// 开始含该分钟，结束含该分钟整分钟（或整天），内部转成 UTC ISO 做字符串比较。
+function parseSearchBoundary(value, isEnd) {
+  const v = String(value || "").trim();
+  if (!v) return null;
+  let ms;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+    ms = Date.parse(v + "T00:00:00+08:00");
+    if (isEnd) ms += 86400_000;
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v)) {
+    ms = Date.parse(v + ":00+08:00");
+    if (isEnd) ms += 60_000;
+  } else {
+    ms = Date.parse(v);
+  }
+  if (Number.isNaN(ms)) throw searchError("时间格式不正确：" + v);
+  return ms;
+}
+
+function parseSearchParams(params) {
+  const q = String(params.get("q") || "").trim().slice(0, 100);
+  const recipient = String(params.get("recipient") || "").trim().slice(0, 100);
+  const typesRaw = String(params.get("types") || "").split(",").map(s => s.trim()).filter(Boolean);
+  const types = typesRaw.length ? [...new Set(typesRaw.filter(t => SEARCH_TYPES.includes(t)))] : [...SEARCH_TYPES];
+  if (!types.length) throw searchError("至少选一种类型（通知卡 / 决断卡 / 派单任务）");
+  const fromMs = parseSearchBoundary(params.get("from"), false);
+  const toMs = parseSearchBoundary(params.get("to"), true);
+  if (fromMs !== null && toMs !== null && fromMs >= toMs) throw searchError("开始时间必须早于结束时间");
+  const limit = Math.min(100, Math.max(1, Number(params.get("limit")) || 50));
+  const offset = Math.min(2000, Math.max(0, Number(params.get("offset")) || 0));
+  return { q, recipient, types, fromMs, toMs, limit, offset };
+}
+
+function openSearchDb() {
+  const { DatabaseSync } = require("node:sqlite");
+  return new DatabaseSync(DB_FILE, { readOnly: true });
+}
+
+const J = f => `json_extract(data,'$.${f}')`;
+function likeAny(fields, pattern, args) {
+  const clause = fields.map(f => `CAST(COALESCE(${J(f)},'') AS TEXT) LIKE ? ESCAPE '\\'`).join(" OR ");
+  for (const _ of fields) args.push(pattern);
+  return `(${clause})`;
+}
+
+// 卡片（notice / decision 两类分开查，分别计数）
+function searchCards(db, type, p, fetchLimit) {
+  const args = [];
+  const where = ["collection='cards'"];
+  where.push(type === "notice" ? `${J("kind")}='notice'` : `${J("kind")}<>'notice'`);
+  if (p.q) where.push(likeAny(["title", "text", "result", "answer", "options", "rule", "agent", "by", "source", "id"], likePattern(p.q), args));
+  if (p.recipient) {
+    const aliases = recipientAliases(p.recipient);
+    const parts = [likeAny(["agent", "rule", "source", "by"], likePattern(p.recipient), args)];
+    if (aliases.length) {
+      parts.push(`${J("agent")} IN (${aliases.map(() => "?").join(",")})`);
+      args.push(...aliases);
+    }
+    where.push(`(${parts.join(" OR ")})`);
+  }
+  if (p.fromMs !== null) { where.push(`${J("created_at")}>=?`); args.push(new Date(p.fromMs).toISOString()); }
+  if (p.toMs !== null) { where.push(`${J("created_at")}<?`); args.push(new Date(p.toMs).toISOString()); }
+  const sql = `SELECT ${J("id")} id, ${J("kind")} kind, ${J("state")} state, ${J("title")} title,
+      ${J("text")} text, ${J("options")} options, ${J("choice")} choice, ${J("answer")} answer,
+      ${J("by")} by, ${J("result")} result, ${J("rule")} rule, ${J("source")} source,
+      ${J("agent")} agent, ${J("created_at")} created_at, COUNT(*) OVER () total
+    FROM projections WHERE ${where.join(" AND ")}
+    ORDER BY ${J("created_at")} DESC, ${J("id")} DESC LIMIT ?`;
+  const rows = db.prepare(sql).all(...args, fetchLimit);
+  const items = rows.map(r => {
+    let options = [];
+    try { options = JSON.parse(r.options || "[]"); } catch {}
+    const chosen = r.choice != null && options[r.choice] ? "已选：" + options[r.choice] : "";
+    const result = [chosen, r.answer ? "回复：" + r.answer : "", r.result ? "结果：" + r.result : ""].filter(Boolean).join("\n");
+    return {
+      type, subtype: "card", id: "#" + r.id, title: r.title || "未命名卡片",
+      body: capText(r.text, SEARCH_BODY_CAP), result: capText(result, SEARCH_RESULT_CAP),
+      state: r.state || "", createdAt: r.created_at,
+      recipient: r.agent || r.rule || r.source || "",
+      meta: [r.rule ? "规则：" + r.rule : "", r.source ? "来源：" + r.source : "", r.by ? "处理人：" + r.by : ""].filter(Boolean)
+    };
+  });
+  return { items, total: rows.length ? Number(rows[0].total) : 0 };
+}
+
+// 派活运行记录（中台 runs，含巡检/看门狗等全部执行器）
+function searchRuns(db, p, fetchLimit) {
+  const args = [];
+  const where = ["collection='runs'"];
+  if (p.q) where.push(likeAny(["rule", "agent", "summary", "error", "state", "id"], likePattern(p.q), args));
+  if (p.recipient) {
+    const aliases = recipientAliases(p.recipient);
+    const parts = [likeAny(["agent", "rule"], likePattern(p.recipient), args)];
+    if (aliases.length) {
+      parts.push(`${J("agent")} IN (${aliases.map(() => "?").join(",")})`);
+      args.push(...aliases);
+    }
+    where.push(`(${parts.join(" OR ")})`);
+  }
+  if (p.fromMs !== null) { where.push(`${J("created_at")}>=?`); args.push(new Date(p.fromMs).toISOString()); }
+  if (p.toMs !== null) { where.push(`${J("created_at")}<?`); args.push(new Date(p.toMs).toISOString()); }
+  const sql = `SELECT ${J("id")} id, ${J("rule")} rule, ${J("agent")} agent, ${J("state")} state,
+      ${J("attempts")} attempts, ${J("created_at")} created_at, ${J("finished_at")} finished_at,
+      ${J("summary")} summary, ${J("error")} error, COUNT(*) OVER () total
+    FROM projections WHERE ${where.join(" AND ")}
+    ORDER BY ${J("created_at")} DESC, ${J("id")} DESC LIMIT ?`;
+  const rows = db.prepare(sql).all(...args, fetchLimit);
+  const items = rows.map(r => ({
+    type: "dispatch", subtype: "run", id: "运行 #" + r.id, title: r.rule || "派活任务",
+    body: capText(r.summary || r.error || "", SEARCH_BODY_CAP),
+    result: r.error && r.summary ? capText("报错：" + r.error, SEARCH_RESULT_CAP) : "",
+    state: r.state || "", createdAt: r.created_at,
+    recipient: r.agent || "",
+    meta: ["执行器：" + (r.agent || "未知"), r.attempts > 1 ? "尝试 " + r.attempts + " 次" : "",
+      r.finished_at ? "完成：" + when(r.finished_at) : ""].filter(Boolean)
+  }));
+  return { items, total: rows.length ? Number(rows[0].total) : 0 };
+}
+
+// Muse 投递箱派单（tasks.json 全量）
+function searchInbox(p, fetchLimit) {
+  let tasks = [];
+  try {
+    const d = JSON.parse(fs.readFileSync(INBOX_FILE, "utf8"));
+    tasks = Object.values(d.tasks || {});
+  } catch {}
+  const q = p.q.toLowerCase();
+  const recipient = p.recipient.toLowerCase();
+  const aliases = recipientAliases(p.recipient);
+  const matched = tasks.filter(t => {
+    const createdMs = t.created_at ? t.created_at * 1000 : null;
+    if (p.fromMs !== null && (createdMs === null || createdMs < p.fromMs)) return false;
+    if (p.toMs !== null && (createdMs === null || createdMs >= p.toMs)) return false;
+    if (q) {
+      const hay = [t.id, t.title, t.detail, t.outcome, t.assignee, t.claimed_by, t.status,
+        MUSE_LABELS[t.assignee], MUSE_LABELS[t.claimed_by]].filter(Boolean).join("\n").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (recipient) {
+      const fields = [t.assignee, t.claimed_by, t.created_by, MUSE_LABELS[t.assignee], MUSE_LABELS[t.claimed_by]]
+        .filter(Boolean).join("\n").toLowerCase();
+      if (!fields.includes(recipient) && !aliases.includes(t.assignee) && !aliases.includes(t.claimed_by)) return false;
+    }
+    return true;
+  });
+  matched.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  const items = matched.slice(0, fetchLimit).map(t => ({
+    type: "dispatch", subtype: "inbox", id: t.id, title: t.title || t.id,
+    body: capText(t.detail, SEARCH_BODY_CAP), result: capText(t.outcome, SEARCH_RESULT_CAP),
+    state: INBOX_STATUS_LABELS[t.status] ? INBOX_STATUS_LABELS[t.status] + "（" + t.status + "）" : (t.status || ""),
+    createdAt: t.created_at ? new Date(t.created_at * 1000).toISOString() : "",
+    recipient: MUSE_LABELS[t.claimed_by] || MUSE_LABELS[t.assignee] || t.assignee || "",
+    meta: ["指派：" + (MUSE_LABELS[t.assignee] || t.assignee || "未指定"),
+      t.claimed_by ? "领取：" + (MUSE_LABELS[t.claimed_by] || t.claimed_by) : "",
+      t.created_by ? "投递：" + t.created_by : ""].filter(Boolean)
+  }));
+  return { items, total: matched.length };
+}
+
+function searchHistory(params) {
+  const p = parseSearchParams(params);
+  const fetchLimit = p.offset + p.limit;
+  const counts = { notice: null, decision: null, dispatch: null };
+  let items = [];
+  let warning = "";
+  const needDb = p.types.some(t => t === "notice" || t === "decision" || t === "dispatch");
+  let db = null;
+  if (needDb) {
+    try { db = openSearchDb(); } catch (e) { warning = "历史库不可用（" + String(e.message || e) + "），卡片与派活结果缺失"; }
+  }
+  try {
+    if (db && p.types.includes("notice")) {
+      const r = searchCards(db, "notice", p, fetchLimit);
+      counts.notice = r.total; items.push(...r.items);
+    }
+    if (db && p.types.includes("decision")) {
+      const r = searchCards(db, "decision", p, fetchLimit);
+      counts.decision = r.total; items.push(...r.items);
+    }
+    if (p.types.includes("dispatch")) {
+      const inbox = searchInbox(p, fetchLimit);
+      let runsTotal = null;
+      if (db) {
+        const runs = searchRuns(db, p, fetchLimit);
+        runsTotal = runs.total; items.push(...runs.items);
+      }
+      items.push(...inbox.items);
+      counts.dispatch = runsTotal === null ? inbox.total : runsTotal + inbox.total;
+      counts.dispatchInbox = inbox.total;
+      counts.dispatchRuns = runsTotal;
+    }
+  } finally {
+    if (db) { try { db.close(); } catch {} }
+  }
+  items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const total = SEARCH_TYPES.reduce((sum, t) => sum + (counts[t] || 0), 0);
+  return {
+    ok: true, q: p.q, recipient: p.recipient, types: p.types,
+    limit: p.limit, offset: p.offset, total, counts, warning,
+    items: items.slice(p.offset, p.offset + p.limit)
+  };
+}
+
+// 接收人候选（下拉提示）：三台 Muse + 历史里出现过的执行器/来源/处理人，缓存 10 分钟
+let recipientsCache = { at: 0, data: null };
+function searchRecipients() {
+  if (recipientsCache.data && Date.now() - recipientsCache.at < 600_000) return recipientsCache.data;
+  const groups = [
+    { label: "Muse（派单接收人）", options: Object.entries(MUSE_LABELS).map(([value, label]) => ({ value, label })) },
+    { label: "执行器 / 来源 Agent", options: [] },
+    { label: "卡片处理人", options: [] }
+  ];
+  try {
+    const db = openSearchDb();
+    try {
+      const agents = db.prepare(
+        `SELECT DISTINCT ${J("agent")} v FROM projections WHERE collection IN ('cards','runs') AND ${J("agent")} IS NOT NULL ORDER BY v`
+      ).all().map(r => String(r.v)).filter(Boolean);
+      groups[1].options = agents.map(v => ({ value: v, label: v }));
+      const bys = db.prepare(
+        `SELECT DISTINCT ${J("by")} v FROM projections WHERE collection='cards' AND ${J("by")} IS NOT NULL ORDER BY v`
+      ).all().map(r => String(r.v)).filter(Boolean);
+      groups[2].options = bys.map(v => ({ value: v, label: v }));
+    } finally { try { db.close(); } catch {} }
+  } catch {}
+  const data = { ok: true, groups: groups.filter(g => g.options.length) };
+  recipientsCache = { at: Date.now(), data };
+  return data;
+}
+
 
 async function page() {
   const s = await hub("/v1/state");
@@ -1079,6 +1343,108 @@ button.chip.active .chip-count {
   }
 }
 
+/* 全历史搜索选项卡 */
+.panel-section.span-12 { grid-column: span 12; }
+.search-form {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.search-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.search-field label { font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+.search-field input[type="search"],
+.search-field input[type="text"],
+.search-field input[type="datetime-local"] {
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  min-width: 0;
+  width: 100%;
+}
+.search-field input:focus { border-color: var(--focus-ring); }
+.search-field.f-q { grid-column: span 4; }
+.search-field.f-recipient { grid-column: span 3; }
+.search-field.f-from, .search-field.f-to { grid-column: span 2; }
+.search-field.f-actions { grid-column: span 1; justify-content: flex-end; }
+.search-types {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.search-types .types-label { font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+label.type-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--t-border, var(--border-strong));
+  background: var(--t-bg, var(--card-bg));
+  color: var(--t-text, var(--text-secondary));
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+label.type-chip input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+label.type-chip:has(input:checked) {
+  background: var(--t-active, var(--accent));
+  border-color: var(--t-active, var(--accent));
+  color: #ffffff;
+}
+.search-quick { display: inline-flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.search-quick button {
+  min-height: 36px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.search-quick button:hover { border-color: var(--accent-soft-border); color: var(--text); }
+.search-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.search-summary { margin-bottom: 12px; }
+.search-summary:empty { display: none; }
+.search-more { display: flex; justify-content: center; margin-top: 14px; }
+mark.search-hit {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+@media (max-width: 960px) {
+  .panel-section.span-12 { grid-column: auto; }
+  .search-field.f-q, .search-field.f-recipient { grid-column: span 6; }
+  .search-field.f-from, .search-field.f-to { grid-column: span 6; }
+  .search-field.f-actions { grid-column: span 12; }
+  .search-quick { margin-left: 0; }
+}
+@media (max-width: 600px) {
+  .search-field.f-q, .search-field.f-recipient,
+  .search-field.f-from, .search-field.f-to { grid-column: span 12; }
+  .search-field input[type="search"],
+  .search-field input[type="text"],
+  .search-field input[type="datetime-local"] { font-size: 16px; }
+  .search-actions .btn { flex: 1 1 auto; }
+}
+@media (max-width: 600px) {
+  #search-results .card-head { flex-direction: column; }
+  #search-results .card-meta { flex-shrink: 1; min-width: 0; }
+}
+
+
 [hidden] { display: none !important; }
 
 @media (max-width: 960px) {
@@ -1126,6 +1492,7 @@ button.chip.active .chip-count {
       ${navItem("#sec-inbox", ICONS.inbox, "Muse 投递箱", inbox.count, false)}
       ${navItem("#sec-workbench", ICONS.workbench, "工作台", wb.count, false)}
       ${navItem("#sec-recent", ICONS.recent, "最近已处理", recent.length, false)}
+      ${navItem("#sec-search", ICONS.search, "搜索", "全历史", false)}
     </nav>
   </header>
 
@@ -1176,6 +1543,54 @@ button.chip.active .chip-count {
         <span class="sec-count">${recent.length}</span>
       </div>
       ${recent.map(c => cardHtml(c, "done")).join("") || '<p class="empty">暂无最近已处理记录</p>'}
+    </section>
+
+    <section id="sec-search" class="panel-section span-12 tone-all">
+      <div class="sec-head">
+        <div class="sec-title"><span class="sec-ico">${ICONS.search}</span><h2>搜索</h2></div>
+        <span class="sec-count">全历史</span>
+      </div>
+      <div class="search-form">
+        <div class="search-field f-q">
+          <label for="search-q">关键词</label>
+          <input id="search-q" type="search" placeholder="标题、正文、结果里搜…" autocomplete="off">
+        </div>
+        <div class="search-field f-recipient">
+          <label for="search-recipient">接收人</label>
+          <input id="search-recipient" type="text" list="search-recipients" placeholder="三台 Muse / 执行器 / 处理人" autocomplete="off">
+          <datalist id="search-recipients"></datalist>
+        </div>
+        <div class="search-field f-from">
+          <label for="search-from">开始时间（北京时间）</label>
+          <input id="search-from" type="datetime-local">
+        </div>
+        <div class="search-field f-to">
+          <label for="search-to">结束时间（含）</label>
+          <input id="search-to" type="datetime-local">
+        </div>
+        <div class="search-field f-actions">
+          <div class="search-actions">
+            <button type="button" class="btn btn-submit" id="search-go">搜索</button>
+            <button type="button" class="btn btn-ghost" id="search-clear">清空</button>
+          </div>
+        </div>
+      </div>
+      <div class="search-types" role="group" aria-label="搜索类型">
+        <span class="types-label">类型：</span>
+        <label class="type-chip tone-notice"><input type="checkbox" class="search-type" value="notice" checked><span>通知卡</span></label>
+        <label class="type-chip tone-decision"><input type="checkbox" class="search-type" value="decision" checked><span>决断卡</span></label>
+        <label class="type-chip tone-claimed"><input type="checkbox" class="search-type" value="dispatch" checked><span>派单任务</span></label>
+        <span class="search-quick" role="group" aria-label="快捷时间段">
+          <button type="button" data-search-range="today">今天</button>
+          <button type="button" data-search-range="7d">近 7 天</button>
+          <button type="button" data-search-range="30d">近 30 天</button>
+          <button type="button" data-search-range="all">全部时间</button>
+        </span>
+      </div>
+      <p class="filter-note">搜全部历史，不只当前页面：通知卡与决断卡查中台卡片库，派单任务含 Muse 投递箱派单和全部派活运行。结果只读，不带结案/决断按钮；不填条件直接搜，显示最近 50 条。</p>
+      <div class="search-summary" id="search-summary" aria-live="polite"></div>
+      <div id="search-results"><p class="empty">输入关键词、接收人或时间段，点「搜索」</p></div>
+      <div class="search-more"><button type="button" class="btn btn-ghost" id="search-more" hidden>加载更多</button></div>
     </section>
   </div>
 </main>
@@ -1270,6 +1685,178 @@ function filterInbox(status) {
 document.querySelectorAll('[data-inbox-filter]').forEach(btn => {
   btn.addEventListener('click', () => filterInbox(btn.dataset.inboxFilter));
 });
+/* 全历史搜索：关键词 / 接收人 / 时间段，通知卡+决断卡+派单任务 */
+var searchState = { offset: 0, limit: 50, total: 0, shown: 0, busy: false, recipientsLoaded: false };
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function highlightHtml(text, q) {
+  var raw = String(text == null ? '' : text);
+  if (!q) return escHtml(raw);
+  var lower = raw.toLowerCase(), needle = q.toLowerCase(), out = '', i = 0, at;
+  while ((at = lower.indexOf(needle, i)) !== -1) {
+    out += escHtml(raw.slice(i, at)) + '<mark class="search-hit">' + escHtml(raw.slice(at, at + needle.length)) + '</mark>';
+    i = at + needle.length;
+  }
+  return out + escHtml(raw.slice(i));
+}
+function searchTimeText(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  return isNaN(d.getTime()) ? String(iso)
+    : d.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+}
+var SEARCH_TYPE_LABELS = { notice: '通知卡', decision: '决断卡', dispatch: '派单任务' };
+var SEARCH_SUBTYPE_LABELS = { card: '', inbox: '投递箱', run: '派活运行' };
+function searchItemHtml(item, q) {
+  var tone = item.type === 'notice' ? 'tone-notice' : item.type === 'decision' ? 'tone-decision' : 'tone-claimed';
+  var typeLabel = SEARCH_TYPE_LABELS[item.type] || item.type;
+  var sub = SEARCH_SUBTYPE_LABELS[item.subtype];
+  var badge = typeLabel + (sub ? ' · ' + sub : '') + (item.state ? ' · ' + item.state : '');
+  var pills = '';
+  if (item.recipient) pills += '<span class="meta-pill">接收人：' + escHtml(item.recipient) + '</span>';
+  (item.meta || []).forEach(function (m) { pills += '<span class="meta-pill">' + escHtml(m) + '</span>'; });
+  var body = '';
+  if (item.body) {
+    if (item.body.length > 600 || item.body.split('\\n').length > 14) {
+      var label = '全文 · 共 ' + item.body.length + ' 字';
+      body = '<div class="card-body-wrap is-collapsed"><pre class="card-body">' + highlightHtml(item.body, q) + '</pre>'
+        + '<button type="button" class="btn btn-ghost body-toggle" aria-expanded="false"'
+        + ' data-expand-label="展开' + label + '" data-collapse-label="收起' + label + '"'
+        + ' onclick="toggleBody(this)">展开' + label + '</button></div>';
+    } else {
+      body = '<pre class="card-body">' + highlightHtml(item.body, q) + '</pre>';
+    }
+  }
+  var result = item.result ? '<div class="result"><span>' + highlightHtml(item.result, q) + '</span></div>' : '';
+  return '<article class="card ' + tone + '">'
+    + '<header class="card-head"><div class="card-title-wrap">'
+    + '<span class="card-id">' + escHtml(item.id) + '</span>'
+    + '<b class="card-title">' + highlightHtml(item.title, q) + '</b></div>'
+    + '<div class="card-meta"><span class="badge ' + tone + '"><span class="dot" aria-hidden="true"></span><span>' + escHtml(badge) + '</span></span>'
+    + (item.createdAt ? '<span class="meta-time"><span>' + escHtml(searchTimeText(item.createdAt)) + '</span></span>' : '')
+    + '</div></header>'
+    + (pills ? '<div class="meta-pills">' + pills + '</div>' : '')
+    + body + result + '</article>';
+}
+function searchParams(offset) {
+  var types = [];
+  document.querySelectorAll('.search-type').forEach(function (el) { if (el.checked) types.push(el.value); });
+  var p = new URLSearchParams();
+  p.set('q', document.getElementById('search-q').value.trim());
+  p.set('recipient', document.getElementById('search-recipient').value.trim());
+  p.set('types', types.join(','));
+  p.set('from', document.getElementById('search-from').value);
+  p.set('to', document.getElementById('search-to').value);
+  p.set('limit', String(searchState.limit));
+  p.set('offset', String(offset));
+  return p;
+}
+async function runSearch(append) {
+  if (searchState.busy) return;
+  var types = document.querySelectorAll('.search-type:checked');
+  var summary = document.getElementById('search-summary');
+  var results = document.getElementById('search-results');
+  var more = document.getElementById('search-more');
+  var go = document.getElementById('search-go');
+  if (!types.length) { summary.innerHTML = '<p class="warn-banner">至少选一种类型</p>'; return; }
+  if (!append) { searchState.offset = 0; searchState.shown = 0; }
+  searchState.busy = true;
+  go.disabled = true; go.textContent = '搜索中…';
+  more.disabled = true;
+  document.body.classList.add('is-busy');
+  try {
+    var r = await fetch('api/search?' + searchParams(searchState.offset).toString());
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(j.error || ('搜索失败 ' + r.status));
+    searchState.total = j.total || 0;
+    var html = (j.items || []).map(function (item) { return searchItemHtml(item, j.q); }).join('');
+    if (append) {
+      results.insertAdjacentHTML('beforeend', html);
+    } else {
+      results.innerHTML = html || '<p class="empty">没有符合条件的记录，换个关键词、接收人或放宽时间段再试</p>';
+    }
+    searchState.shown += (j.items || []).length;
+    searchState.offset += (j.items || []).length;
+    var c = j.counts || {};
+    var parts = [];
+    if (c.notice != null) parts.push('通知卡 ' + c.notice + ' 条');
+    if (c.decision != null) parts.push('决断卡 ' + c.decision + ' 条');
+    if (c.dispatch != null) {
+      parts.push('派单任务 ' + c.dispatch + ' 条'
+        + (c.dispatchInbox != null ? '（投递箱 ' + c.dispatchInbox + ' + 派活运行 ' + (c.dispatchRuns == null ? '?' : c.dispatchRuns) + '）' : ''));
+    }
+    summary.innerHTML = '<p class="filter-note">共 ' + searchState.total + ' 条'
+      + (parts.length ? '：' + escHtml(parts.join('，')) : '')
+      + '；已显示 ' + searchState.shown + ' 条，按时间倒序</p>'
+      + (j.warning ? '<p class="warn-banner">' + escHtml(j.warning) + '</p>' : '');
+    more.hidden = searchState.shown >= searchState.total;
+  } catch (err) {
+    summary.innerHTML = '<p class="warn-banner">' + escHtml(err && err.message ? err.message : String(err)) + '</p>';
+  } finally {
+    searchState.busy = false;
+    go.disabled = false; go.textContent = '搜索';
+    more.disabled = false;
+    document.body.classList.remove('is-busy');
+  }
+}
+function localInputValue(d) {
+  var pad = function (n) { return String(n).padStart(2, '0'); };
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+    + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function setSearchRange(range) {
+  var from = document.getElementById('search-from');
+  var to = document.getElementById('search-to');
+  var now = new Date();
+  if (range === 'all') { from.value = ''; to.value = ''; return; }
+  var start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (range === '7d') start.setDate(start.getDate() - 6);
+  if (range === '30d') start.setDate(start.getDate() - 29);
+  from.value = localInputValue(start);
+  to.value = localInputValue(now);
+}
+async function loadSearchRecipients() {
+  if (searchState.recipientsLoaded) return;
+  searchState.recipientsLoaded = true;
+  try {
+    var r = await fetch('api/search/recipients');
+    var j = await r.json().catch(function () { return {}; });
+    var list = document.getElementById('search-recipients');
+    (j.groups || []).forEach(function (g) {
+      (g.options || []).forEach(function (o) {
+        var opt = document.createElement('option');
+        opt.value = o.value;
+        opt.label = g.label + (o.label && o.label !== o.value ? ' · ' + o.label : '');
+        list.appendChild(opt);
+      });
+    });
+  } catch (err) { /* 候选加载失败不影响手输接收人 */ }
+}
+document.getElementById('search-go').addEventListener('click', function () { runSearch(false); });
+document.getElementById('search-more').addEventListener('click', function () { runSearch(true); });
+document.getElementById('search-clear').addEventListener('click', function () {
+  document.getElementById('search-q').value = '';
+  document.getElementById('search-recipient').value = '';
+  document.getElementById('search-from').value = '';
+  document.getElementById('search-to').value = '';
+  document.querySelectorAll('.search-type').forEach(function (el) { el.checked = true; });
+  document.getElementById('search-summary').innerHTML = '';
+  document.getElementById('search-results').innerHTML = '<p class="empty">输入关键词、接收人或时间段，点「搜索」</p>';
+  document.getElementById('search-more').hidden = true;
+  searchState.offset = 0; searchState.shown = 0; searchState.total = 0;
+});
+['search-q', 'search-recipient', 'search-from', 'search-to'].forEach(function (id) {
+  document.getElementById(id).addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') { ev.preventDefault(); runSearch(false); }
+  });
+});
+document.getElementById('search-recipient').addEventListener('focus', loadSearchRecipients);
+document.querySelectorAll('[data-search-range]').forEach(function (btn) {
+  btn.addEventListener('click', function () { setSearchRange(btn.dataset.searchRange); runSearch(false); });
+});
 document.getElementById('back-to-top').addEventListener('click', () => {
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
@@ -1311,6 +1898,21 @@ http.createServer(async (req, res) => {
       const out = await hub(`/v1/cards/${m[1]}/${m[2]}`, { method: "POST", body: JSON.stringify(given) });
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify(out));
+    }
+    if (req.method === "GET" && /(?:^|\/)api\/search\/recipients$/.test(url.pathname)) {
+      const data = searchRecipients();
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return res.end(JSON.stringify(data));
+    }
+    if (req.method === "GET" && /(?:^|\/)api\/search$/.test(url.pathname)) {
+      try {
+        const data = searchHistory(url.searchParams);
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        return res.end(JSON.stringify(data));
+      } catch (e) {
+        res.writeHead(e.statusCode || 500, { "content-type": "application/json", "cache-control": "no-store" });
+        return res.end(JSON.stringify({ error: String(e.message || e) }));
+      }
     }
     if (req.method === "GET") {
       // 先生成页面再发头：page() 抛错时 catch 才能正常回 500，不会 ERR_HTTP_HEADERS_SENT 打崩进程
