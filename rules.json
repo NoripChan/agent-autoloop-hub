@@ -18,6 +18,9 @@
     "tailscale": {
       "name": "Tailscale",
       "adapter": "tailscale-source"
+    },
+    "backup-watch": {
+      "name": "备份巡视"
     }
   },
   "agents": {
@@ -66,9 +69,17 @@
       "worker": "v2ray",
       "use": "command",
       "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/Ops/scripts/backup/run_backup_report.py",
+        "--name",
+        "oracle-v2ray",
+        "--subject",
+        "oracle-vps",
+        "--log",
+        "/home/ubuntu/.backup_r2d.log",
+        "--",
         "/bin/bash",
-        "-c",
-        "/home/ubuntu/Ops/scripts/backup/backup_to_r2d_ftp.sh >> /home/ubuntu/.backup_r2d.log 2>&1; echo '做完了：备份到 R2D已跑完，详见日志'"
+        "/home/ubuntu/Ops/scripts/backup/backup_to_r2d_ftp.sh"
       ]
     },
     "backup-gcp": {
@@ -76,9 +87,17 @@
       "worker": "gcp",
       "use": "command",
       "command": [
+        "/usr/bin/python3",
+        "/home/norip/Ops/scripts/backup/run_backup_report.py",
+        "--name",
+        "google-vps",
+        "--subject",
+        "google-vps",
+        "--log",
+        "/home/norip/.backup_r2d.log",
+        "--",
         "/bin/bash",
-        "-c",
-        "/home/norip/Ops/scripts/backup/backup_to_r2d_ftp.sh >> /home/norip/.backup_r2d.log 2>&1; echo '做完了：备份到 R2D已跑完，详见日志'"
+        "/home/norip/Ops/scripts/backup/backup_to_r2d_ftp.sh"
       ]
     },
     "backup-oracle-new": {
@@ -86,9 +105,17 @@
       "worker": "oracle-new",
       "use": "command",
       "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/Ops/scripts/backup/run_backup_report.py",
+        "--name",
+        "oracle-new",
+        "--subject",
+        "oracle-new",
+        "--log",
+        "/home/ubuntu/.backup_r2d.log",
+        "--",
         "/bin/bash",
-        "-c",
-        "/home/ubuntu/Ops/scripts/backup/backup_to_r2d_ftp.sh >> /home/ubuntu/.backup_r2d.log 2>&1; echo '做完了：备份到 R2D已跑完，详见日志'"
+        "/home/ubuntu/Ops/scripts/backup/backup_to_r2d_ftp.sh"
       ]
     },
     "agnes-instabox": {
@@ -244,6 +271,15 @@
       "use": "command",
       "command": [
         "/usr/bin/python3",
+        "/Users/noripchan/.local/share/hub-workbench/run_backup_report.py",
+        "--name",
+        "工作台",
+        "--subject",
+        "workbench",
+        "--log",
+        "/Users/noripchan/agent-workbench-backup/backup-pull.log",
+        "--",
+        "/usr/bin/python3",
         "/Users/noripchan/.local/share/hub-workbench/backup_pull.py"
       ]
     },
@@ -277,6 +313,16 @@
         "notify-from-context"
       ],
       "access": "edit"
+    },
+    "backup-freshness": {
+      "name": "备份逾期检查",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/Ops/scripts/backup/backup_freshness_check.py"
+      ],
+      "access": "read"
     }
   },
   "channels": {
@@ -383,7 +429,13 @@
       "to": "backup-v2ray",
       "cwd": "/home/ubuntu/Ops/scripts/backup",
       "group": "backup-v2ray",
-      "tell": "needed"
+      "tell": "always",
+      "emits": {
+        "source": "backup-watch",
+        "types": [
+          "backup.failed"
+        ]
+      }
     },
     {
       "name": "备份到R2D-gcp",
@@ -393,7 +445,13 @@
       "to": "backup-gcp",
       "cwd": "/home/norip/Ops/scripts/backup",
       "group": "backup-gcp",
-      "tell": "needed"
+      "tell": "always",
+      "emits": {
+        "source": "backup-watch",
+        "types": [
+          "backup.failed"
+        ]
+      }
     },
     {
       "name": "备份到R2D-oracle-new",
@@ -403,7 +461,13 @@
       "to": "backup-oracle-new",
       "cwd": "/home/ubuntu/Ops/scripts/backup",
       "group": "backup-oracle-new",
-      "tell": "needed"
+      "tell": "always",
+      "emits": {
+        "source": "backup-watch",
+        "types": [
+          "backup.failed"
+        ]
+      }
     },
     {
       "name": "AI-Agnes",
@@ -618,7 +682,13 @@
       "to": "workbench-backup",
       "cwd": "/Users/noripchan/agent-workbench-backup",
       "group": "workbench-backup",
-      "tell": "needed"
+      "tell": "always",
+      "emits": {
+        "source": "backup-watch",
+        "types": [
+          "backup.failed"
+        ]
+      }
     },
     {
       "name": "工作台清理",
@@ -671,6 +741,36 @@
           "muse.task.decision-needed"
         ]
       }
+    },
+    {
+      "name": "备份逾期检查",
+      "when": {
+        "cron": "20 9 * * *"
+      },
+      "to": "backup-freshness",
+      "cwd": "/home/ubuntu/Ops/scripts/backup",
+      "group": "backup-freshness",
+      "tell": "always",
+      "emits": {
+        "source": "backup-watch",
+        "types": [
+          "backup.overdue"
+        ]
+      }
+    },
+    {
+      "name": "备份失败派 Muse 排查",
+      "to": "muse-inbox-enqueue",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "backup-patrol",
+      "tell": "needed",
+      "when": {
+        "source": "backup-watch",
+        "types": [
+          "backup.failed",
+          "backup.overdue"
+        ]
+      }
     }
   ],
   "elsewhere": [
@@ -694,6 +794,20 @@
       "to": "muse-cloud",
       "cron": "*/30 * * * *",
       "where": "Muse 云电脑定时任务 + InstaBox（每30分钟唤醒+核进度，只在新进展时向中台发卡）"
+    },
+    {
+      "name": "云电脑每日增量备份",
+      "source": "muse",
+      "to": "muse-cloud",
+      "cron": "0 4 * * *",
+      "where": "Muse 云电脑定时任务（backup-daily-incremental.sh 每日 04:00 增量备份到 R2D，成功/失败经 emit_to_hub 发卡）"
+    },
+    {
+      "name": "云电脑每周全量备份",
+      "source": "muse",
+      "to": "muse-cloud",
+      "cron": "50 11 * * 4",
+      "where": "Muse 云电脑定时任务（backup-muse-cloud.sh 周四 11:50 全量备份到 R2D，续传 watchdog 兜底，成功/失败经 emit_to_hub 发卡）"
     }
   ],
   "timezone": "Asia/Shanghai",
