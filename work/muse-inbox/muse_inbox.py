@@ -142,7 +142,7 @@ def patrol_task(ev):
                 f"50 行、磁盘和内存、站内地址是否 200、数据库探针 SELECT 1。")
         return (f"patrol-p0-{seed}"[:120] if seed else new_id(),
                 title, body, source or "fault-watch")
-    if etype in ("backup.failed", "backup.overdue") and source == "backup-watch":
+    if etype in ("backup.failed", "backup.overdue") and source in ("backup-watch", "muse-colleague", "muse-noripchan4"):
         kind = "失败" if etype == "backup.failed" else "逾期未跑"
         title = f"备份异常排查：{subject or '备份任务'}{kind}"
         body = (f"备份巡视上报{kind}，按用户 2026-12-18 规则（成功失败都发卡、"
