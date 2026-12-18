@@ -80,11 +80,10 @@ def fetch_r2d():
             "-o", "ProxyCommand=/usr/local/bin/cloudflared access ssh --hostname %h",
             "-F", "/dev/null", "-o", "StrictHostKeyChecking=no",
             "-o", "ConnectTimeout=20", f"root@{R2D_HOST}", cmd]
-    env = dict(os.environ)
-    env.setdefault("HTTPS_PROXY", "http://198.19.0.1:3128")
-    env.setdefault("HTTP_PROXY", "http://198.19.0.1:3128")
-    proc = subprocess.run(args, capture_output=True, text=True,
-                          timeout=90, env=env)
+    # No egress proxy here: this runs on oracle-v2ray with direct
+    # internet, same as router-sentinel. (198.19.0.1:3128 is the cloud
+    # computer's proxy and black-holes cloudflared from the VPS.)
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
     if proc.returncode != 0:
         raise RuntimeError(
             f"SSH R2D 失败 rc={proc.returncode}: {proc.stderr.strip()[-300:]}")
@@ -103,6 +102,9 @@ def main(argv=None):
     ap.add_argument("--label", default="",
                     help="extra tag for the card, e.g. 首次检查")
     args = ap.parse_args(argv)
+    os.environ.setdefault("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
     tag = f"（{args.label}）" if args.label else ""
     try:
         now, entries = fetch_r2d()
