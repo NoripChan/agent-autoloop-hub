@@ -118,6 +118,14 @@ class PatrolTest(unittest.TestCase):
         self.assertIsNotNone(task)
         self.assertIn("逾期", task[1])
 
+    def test_colleague_source_backup_failed_maps(self):
+        for source in ("muse-colleague", "muse-noripchan4"):
+            task = inbox.patrol_task({
+                "type": "backup.failed", "source": source,
+                "subject": source, "summary": "备份失败",
+                "detail": "rsync failed", "id": f"backup-failed-{source}-1"})
+            self.assertIsNotNone(task, source)
+
     def test_wrong_source_ignored(self):
         self.assertIsNone(inbox.patrol_task({
             "type": "backup.failed", "source": "someone-else",
