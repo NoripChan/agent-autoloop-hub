@@ -142,6 +142,17 @@ def patrol_task(ev):
                 f"50 行、磁盘和内存、站内地址是否 200、数据库探针 SELECT 1。")
         return (f"patrol-p0-{seed}"[:120] if seed else new_id(),
                 title, body, source or "fault-watch")
+    if etype in ("backup.failed", "backup.overdue") and source == "backup-watch":
+        kind = "失败" if etype == "backup.failed" else "逾期未跑"
+        title = f"备份异常排查：{subject or '备份任务'}{kind}"
+        body = (f"备份巡视上报{kind}，按用户 2026-12-18 规则（成功失败都发卡、"
+                f"失败派 Muse 排查）派给 Muse 同事排查。\n"
+                f"{summary}\n{detail}\n{instructions}"
+                f"核实顺序参考：先看对应机器备份日志尾部与 R2D 上最新备份文件"
+                f"时间，确认是真失败/真逾期还是已自恢复；不要手动触发真实"
+                f"备份去试，改脚本或生产配置先 needs-decision。")
+        return (f"patrol-backup-{subject}-{seed}"[:120] if seed else new_id(),
+                title, body, source)
     return None
 
 def cmd_enqueue_from_context(args):
