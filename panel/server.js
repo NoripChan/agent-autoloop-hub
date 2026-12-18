@@ -95,17 +95,17 @@ function cardHtml(c, mode) {
 
   const opts = (c.options || []).map((o, i) =>
     mode === "open" && !isNotice
-      ? `<button type="button" class="btn btn-option" onclick="act(${cidArg},'answer',{choice:${i}})">${esc(o)}</button>`
+      ? `<button type="button" class="btn btn-option" onclick="act(${cidArg},'answer',{choice:${i}},this)">${esc(o)}</button>`
       : ""
   ).join("");
   const resolveBtn = mode === "open"
-    ? `<button type="button" class="btn btn-ghost" onclick="resolveCard(${cidArg})">结案</button>`
+    ? `<button type="button" class="btn btn-ghost" onclick="resolveCard(${cidArg},this)">结案</button>`
     : "";
   const actionsRow = (opts || resolveBtn)
     ? `<div class="row action-row">${opts}${resolveBtn}</div>`
     : "";
   const answerText = mode === "open" && !isNotice
-    ? `<div class="row input-row"><input id="t${cid}" type="text" placeholder="或写别的想法…" aria-label="输入回复内容" onkeydown="if(event.key==='Enter'){event.preventDefault();act(${cidArg},'answer',{text:this.value})}"><button type="button" class="btn btn-submit" onclick="act(${cidArg},'answer',{text:document.getElementById('t${cid}').value})">提交</button></div>`
+    ? `<div class="row input-row"><input id="t${cid}" type="text" placeholder="或写别的想法…" aria-label="输入回复内容" onkeydown="if(event.key==='Enter'){event.preventDefault();act(${cidArg},'answer',{text:this.value},this)}"><button type="button" class="btn btn-submit" onclick="act(${cidArg},'answer',{text:document.getElementById('t${cid}').value},this)">提交</button></div>`
     : "";
 
   const choice = c.choice != null && c.options?.[c.choice]
@@ -698,6 +698,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 body.is-busy { cursor: progress; }
+.btn:disabled { opacity: 0.55; cursor: wait; }
 body.is-busy .topbar { opacity: 0.92; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1464,6 +1465,74 @@ mark.search-hit {
   .input-row .btn-submit { flex: 1 1 auto; }
 }
 </style>
+<script>
+// 决断/结案等点击处理放在 head：页面很大，按钮先渲染、文末脚本后执行，
+// 旧版在脚本执行前点按钮会静默无反应（act 未定义），看起来像提交不了。
+async function act(id, action, body, btn) {
+  if (btn && btn.dataset && btn.dataset.busy) return;
+  var card = btn && btn.closest ? btn.closest('.card') : null;
+  var btns = card ? card.querySelectorAll('button') : (btn ? [btn] : []);
+  var origText = btn ? btn.textContent : '';
+  btns.forEach(function (b) { b.disabled = true; if (b.dataset) b.dataset.busy = '1'; });
+  if (btn && btn.tagName !== 'BUTTON') btn.disabled = true;
+  if (btn && btn.tagName === 'BUTTON') btn.textContent = '提交中…';
+  document.body.classList.add('is-busy');
+  function restore() {
+    btns.forEach(function (b) { b.disabled = false; if (b.dataset) delete b.dataset.busy; });
+    if (btn && btn.tagName !== 'BUTTON') { btn.disabled = false; if (btn.dataset) delete btn.dataset.busy; }
+    if (btn && btn.tagName === 'BUTTON') btn.textContent = origText;
+    document.body.classList.remove('is-busy');
+  }
+  try {
+    const r = await fetch('api/cards/' + id + '/' + action, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', 'accept': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var ct = r.headers.get('content-type') || '';
+    if (r.redirected || ct.indexOf('application/json') < 0) {
+      // Cloudflare Access 登录过期时 POST 会被重定向到登录页（HTML 200），
+      // 旧版把这当成功直接刷新，用户只看到选择没提交。
+      alert('登录状态已过期，刚才的选择没有提交。请刷新页面重新登录后再点一次。');
+      restore();
+      return;
+    }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      alert('提交失败：' + (j.error || ('HTTP ' + r.status)));
+      restore();
+      return;
+    }
+    if (j && j.changed === false) {
+      alert('这张卡已经处理过了，页面将刷新。');
+    }
+    if (btn && btn.tagName === 'BUTTON') btn.textContent = '已提交 ✓';
+    setTimeout(function () { location.reload(); }, 350);
+  } catch (err) {
+    alert('提交失败：' + (err && err.message ? err.message : String(err)));
+    restore();
+  }
+}
+function toggleBody(btn) {
+  const wrap = btn.closest('.card-body-wrap');
+  if (!wrap) return;
+  const beforeTop = btn.getBoundingClientRect().top;
+  const collapsed = wrap.classList.toggle('is-collapsed');
+  btn.setAttribute('aria-expanded', String(!collapsed));
+  btn.textContent = collapsed ? btn.dataset.expandLabel : btn.dataset.collapseLabel;
+  if (collapsed) {
+    // 收起后卡片变矮、下面内容顶上来，浏览器保持原 scrollY 会把视窗甩到别的卡片；
+    // 把滚动位置补回按钮上移的距离，让按钮和它下面的内容停在原地，视窗仍在这张卡片。
+    const delta = btn.getBoundingClientRect().top - beforeTop;
+    if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
+  }
+}
+function resolveCard(id, btn) {
+  const reason = prompt('写一句处理结果', '已处理');
+  if (reason) act(id, 'resolve', { reason }, btn);
+}
+</script>
 </head>
 <body>
 <main class="shell">
@@ -1596,44 +1665,6 @@ mark.search-hit {
 </main>
 <button type="button" class="back-to-top" id="back-to-top" aria-label="回到顶部" title="回到顶部"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg><span>回到</span><span>顶部</span></button>
 <script>
-async function act(id, action, body) {
-  document.body.classList.add('is-busy');
-  try {
-    const r = await fetch('api/cards/' + id + '/' + action, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      alert(j.error || r.status);
-      return;
-    }
-    location.reload();
-  } catch (err) {
-    alert(err && err.message ? err.message : String(err));
-  } finally {
-    document.body.classList.remove('is-busy');
-  }
-}
-function toggleBody(btn) {
-  const wrap = btn.closest('.card-body-wrap');
-  if (!wrap) return;
-  const beforeTop = btn.getBoundingClientRect().top;
-  const collapsed = wrap.classList.toggle('is-collapsed');
-  btn.setAttribute('aria-expanded', String(!collapsed));
-  btn.textContent = collapsed ? btn.dataset.expandLabel : btn.dataset.collapseLabel;
-  if (collapsed) {
-    // 收起后卡片变矮、下面内容顶上来，浏览器保持原 scrollY 会把视窗甩到别的卡片；
-    // 把滚动位置补回按钮上移的距离，让按钮和它下面的内容停在原地，视窗仍在这张卡片。
-    const delta = btn.getBoundingClientRect().top - beforeTop;
-    if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
-  }
-}
-function resolveCard(id) {
-  const reason = prompt('写一句处理结果', '已处理');
-  if (reason) act(id, 'resolve', { reason });
-}
 async function resolveAllNotices(ids) {
   if (!ids.length) return;
   if (!confirm('确定把 ' + ids.length + ' 条未处理通知全部标记为已处理？\\n待决断卡不受影响。')) return;
@@ -1892,12 +1923,19 @@ http.createServer(async (req, res) => {
     }
     const m = url.pathname.match(/\/api\/cards\/(\d+)\/(answer|resolve)$/);
     if (req.method === "POST" && m) {
+      const t0 = Date.now();
       let body = "";
       for await (const ch of req) body += ch;
       const given = JSON.parse(body || "{}");
-      const out = await hub(`/v1/cards/${m[1]}/${m[2]}`, { method: "POST", body: JSON.stringify(given) });
-      res.writeHead(200, { "content-type": "application/json" });
-      return res.end(JSON.stringify(out));
+      try {
+        const out = await hub(`/v1/cards/${m[1]}/${m[2]}`, { method: "POST", body: JSON.stringify(given) });
+        console.log(`[panel] POST /api/cards/${m[1]}/${m[2]} choice=${given.choice ?? "-"} textLen=${typeof given.text === "string" ? given.text.length : "-"} changed=${out && out.changed} ${Date.now() - t0}ms`);
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify(out));
+      } catch (e) {
+        console.log(`[panel] POST /api/cards/${m[1]}/${m[2]} FAILED ${Date.now() - t0}ms: ${String(e.message || e)}`);
+        throw e;
+      }
     }
     if (req.method === "GET" && /(?:^|\/)api\/search\/recipients$/.test(url.pathname)) {
       const data = searchRecipients();
