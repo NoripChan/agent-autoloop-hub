@@ -32,9 +32,10 @@ DISK_MIN_MB = 10
 ASK_AFTER_STREAK = 3      # consecutive abnormal rounds (~15 min) before a decision card
 SNOOZE_SEC = 2 * 3600     # "继续观察": ask again after 2h if still bad
 MUTE_SEC = 24 * 3600      # "不用管": no notices/asks for this router for 24h
-# Mac mini DMZ temporary test, user-approved 2026-12-14; allow ONLY public
-# 22 with an OpenSSH banner until 2026-12-21 09:00 Asia/Shanghai, then alarm again.
-DMZ_ALLOW_UNTIL = 1797814800
+# Public 22 -> Mac mini SSH is a permanent, user-approved port forward
+# (DMZ closed 2026-12-15; user decision 2026-12-19: keep 22/3000, alarm on
+# anything else). Allow ONLY a sole public 22 with an OpenSSH banner, with
+# no expiry; dropbear, port 21, or 22 plus any other confirmed port alarms.
 # Xiaomi telemetry/monitoring services user ordered stopped on R2D
 # 2026-12-17 (items 1-17 + autostart-only group). R2D guard script
 # /data/telemetry-guard/guard.sh kills them within a minute and logs to
@@ -133,7 +134,7 @@ def jev_grade(env, hits):
     key = env.get("TYPESAFE_API_KEY", "")
     if not key:
         return None
-    body = {"model": "jev-latest",
+    body = {"model": "jev-1.16.0",
             "state": {"log_lines": [h[:200] for h in hits[:20]]},
             "questions": {"grade": {"type": "choice",
                 "instructions": "给路由器日志异常行定级。同秒批量出现的行可能是缓冲日志攒批刷出（实际跨数小时），按内容不按条数判断。例行云噪声、局域网一两次登录失败=噪声；"
@@ -589,6 +590,11 @@ def confirm_open_ports(ip, ports=(22, 21)):
         (confirmed if hit else transient).append((port, banner))
     return confirmed, transient
 
+def public_ssh22_allowed(confirmed):
+    """Permanent allowlist: sole public 22 with OpenSSH banner, no expiry."""
+    return (len(confirmed) == 1 and confirmed[0][0] == 22
+            and "OpenSSH" in confirmed[0][1])
+
 def main():
     env = load_env()
     try:
@@ -626,16 +632,14 @@ def main():
                         "at": now, "ip": pubip,
                         "ports": [{"port": port, "banner": banner}
                                   for port, banner in transient]}
-                dmz_allowed = (now < DMZ_ALLOW_UNTIL and len(confirmed) == 1
-                               and confirmed[0][0] == 22 and "OpenSSH" in confirmed[0][1])
-                if confirmed and dmz_allowed:
-                    info.append(f"公网出口 {pubip} 端口 22(OpenSSH) 开放，Mac mini DMZ 临时测试白名单内（至 2026-12-21 09:00）")
+                if confirmed and public_ssh22_allowed(confirmed):
+                    info.append(f"公网出口 {pubip} 端口 22(OpenSSH) 开放，常设白名单内（公网22→Mac mini SSH，用户2026-12-19决断长期保留）")
                 elif confirmed:
                     desc = "、".join(
                         f"{port}({banner or '无 banner'})" for port, banner in confirmed)
                     info.append(f"公网出口 {pubip}，22/21 开放:{desc}")
                     if "OpenSSH" in desc:
-                        who = "，banner 为 OpenSSH，疑似 Mac mini 被设为 DMZ/端口转发（非 R2D 本身，R2D 是 dropbear）"
+                        who = "，banner 为 OpenSSH（Mac mini SSH），但不在常设白名单条件内（白名单只放行单独的22+OpenSSH）"
                     elif "dropbear" in desc:
                         who = "，banner 为 dropbear，疑似路由器被映射到公网"
                     else:

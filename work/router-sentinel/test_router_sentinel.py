@@ -258,3 +258,13 @@ tn = sentinel.telemetry_notice(["小米监控服务被自动拉起，guard 已�
 assert tn and tn["title"].endswith("小米监控服务被拉起") and "其他问题" not in tn["text"], tn
 assert sentinel.telemetry_notice(["连接失败（无输出）"]) is None
 print("telemetry notice tests OK")
+
+
+# --- permanent public-22 allowlist (user decision 2026-12-19, no expiry) ---
+assert sentinel.public_ssh22_allowed([(22, "SSH-2.0-OpenSSH_10.3")])
+assert not sentinel.public_ssh22_allowed([(22, "SSH-2.0-dropbear_2020.81")])
+assert not sentinel.public_ssh22_allowed([(22, "SSH-2.0-OpenSSH_10.3"), (21, "")])
+assert not sentinel.public_ssh22_allowed([(21, "")])
+assert not sentinel.public_ssh22_allowed([])
+assert not hasattr(sentinel, "DMZ_ALLOW_UNTIL")
+print("permanent ssh22 allowlist tests OK")
