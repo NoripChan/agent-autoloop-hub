@@ -260,11 +260,20 @@ assert sentinel.telemetry_notice(["连接失败（无输出）"]) is None
 print("telemetry notice tests OK")
 
 
-# --- permanent public-22 allowlist (user decision 2026-12-19, no expiry) ---
-assert sentinel.public_ssh22_allowed([(22, "SSH-2.0-OpenSSH_10.3")])
-assert not sentinel.public_ssh22_allowed([(22, "SSH-2.0-dropbear_2020.81")])
-assert not sentinel.public_ssh22_allowed([(22, "SSH-2.0-OpenSSH_10.3"), (21, "")])
-assert not sentinel.public_ssh22_allowed([(21, "")])
-assert not sentinel.public_ssh22_allowed([])
+# --- standing public port allowlist (user decision 2026-12-22, no expiry) ---
+assert sentinel.public_ports_allowed([(22, "SSH-2.0-OpenSSH_9.9")]) is True
+assert sentinel.public_ports_allowed([(2222, "SSH-2.0-OpenSSH_9.9")]) is True
+assert sentinel.public_ports_allowed([(22, "SSH-2.0-OpenSSH_9.9"), (2222, "SSH-2.0-OpenSSH_9.8")]) is True
+assert sentinel.public_ports_allowed([(22, "SSH-2.0-dropbear_2022.83")]) is False
+assert sentinel.public_ports_allowed([(2222, "SSH-2.0-dropbear_2022.83")]) is False
+assert sentinel.public_ports_allowed([(22, "SSH-2.0-OpenSSH_9.9"), (21, "220 FTP")]) is False
+assert sentinel.public_ports_allowed([(2222, "SSH-2.0-OpenSSH_9.9"), (21, "220 FTP")]) is False
+assert sentinel.public_ports_allowed([(21, "220 FTP")]) is False
+assert sentinel.public_ports_allowed([]) is False
+assert sentinel.public_ports_allowed([(2222, "")]) is False
+assert sentinel.public_ports_allowed([(22, "SSH-2.0-OpenSSH_9.9"), (22, "SSH-2.0-OpenSSH_9.9")]) is False
+assert sentinel.public_ssh22_allowed is sentinel.public_ports_allowed
+assert sentinel.public_ssh22_allowed([(22, "SSH-2.0-OpenSSH_9.9")]) is True
+assert sentinel.public_ssh22_allowed([(2222, "SSH-2.0-OpenSSH_9.9")]) is True
 assert not hasattr(sentinel, "DMZ_ALLOW_UNTIL")
-print("permanent ssh22 allowlist tests OK")
+print("standing public port allowlist tests OK")
