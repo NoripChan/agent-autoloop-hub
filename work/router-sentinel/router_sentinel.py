@@ -32,10 +32,12 @@ DISK_MIN_MB = 10
 ASK_AFTER_STREAK = 3      # consecutive abnormal rounds (~15 min) before a decision card
 SNOOZE_SEC = 2 * 3600     # "继续观察": ask again after 2h if still bad
 MUTE_SEC = 24 * 3600      # "不用管": no notices/asks for this router for 24h
-# Public 22 -> Mac mini SSH is a permanent, user-approved port forward
-# (DMZ closed 2026-12-15; user decision 2026-12-19: keep 22/3000, alarm on
-# anything else). Allow ONLY a sole public 22 with an OpenSSH banner, with
-# no expiry; dropbear, port 21, or 22 plus any other confirmed port alarms.
+# Standing public port allowlist (user decision 2026-12-22, no expiry):
+# Public 22 -> Mac mini SSH; Public 2222 -> AX3600 gateway sshd (App
+# key-only, restricted account, whitelist gateway). Allow only non-empty
+# subsets of {22, 2222} (no duplicates) where every banner contains
+# "OpenSSH". Port 21, dropbear, empty banners, or any other confirmed
+# port/combination alarms; port 3000 is not probed here.
 # Xiaomi telemetry/monitoring services user ordered stopped on R2D
 # 2026-12-17 (items 1-17 + autostart-only group). R2D guard script
 # /data/telemetry-guard/guard.sh kills them within a minute and logs to
@@ -590,10 +592,20 @@ def confirm_open_ports(ip, ports=(22, 21)):
         (confirmed if hit else transient).append((port, banner))
     return confirmed, transient
 
-def public_ssh22_allowed(confirmed):
-    """Permanent allowlist: sole public 22 with OpenSSH banner, no expiry."""
-    return (len(confirmed) == 1 and confirmed[0][0] == 22
-            and "OpenSSH" in confirmed[0][1])
+def public_ports_allowed(confirmed):
+    """Standing allowlist: non-empty subset of {22, 2222}, all OpenSSH."""
+    if not confirmed:
+        return False
+    seen = set()
+    for port, banner in confirmed:
+        if port not in (22, 2222) or port in seen:
+            return False
+        if not isinstance(banner, str) or "OpenSSH" not in banner:
+            return False
+        seen.add(port)
+    return True
+
+public_ssh22_allowed = public_ports_allowed
 
 def main():
     env = load_env()
@@ -623,31 +635,43 @@ def main():
         problems, info, pubip = check_router(key, r, st, env)
         if key == "r2d":
             if pubip:
-                confirmed, transient = confirm_open_ports(pubip)
+                confirmed, transient = confirm_open_ports(pubip, ports=(22, 21, 2222))
                 if transient:
-                    desc = "、".join(
-                        f"{port}({banner or '无 banner'})" for port, banner in transient)
-                    info.append(f"公网出口 {pubip} 端口 {desc} 曾瞬时连通、复测已关闭，不报警")
+                    t_desc = "、".join(
+                        f"{p}({b or '无banner'})" for p, b in transient)
                     st["last_transient_probe"] = {
                         "at": now, "ip": pubip,
-                        "ports": [{"port": port, "banner": banner}
-                                  for port, banner in transient]}
-                if confirmed and public_ssh22_allowed(confirmed):
-                    info.append(f"公网出口 {pubip} 端口 22(OpenSSH) 开放，常设白名单内（公网22→Mac mini SSH，用户2026-12-19决断长期保留）")
+                        "ports": [{"port": p, "banner": b}
+                                  for p, b in transient]}
+                    info.append(f"公网出口 {pubip} 偶发探测命中未复现：{t_desc}（暂不报警）")
+                if confirmed and public_ports_allowed(confirmed):
+                    open_ports = sorted(p for p, _ in confirmed)
+                    port_labels = []
+                    for p in open_ports:
+                        if p == 22:
+                            port_labels.append("22(Mac mini SSH)")
+                        elif p == 2222:
+                            port_labels.append("2222(AX3600 App 密钥专用 SSH)")
+                    info.append(
+                        f"公网出口 {pubip} 开放 {'、'.join(port_labels)}，"
+                        f"均返回 OpenSSH，属常设白名单内（用户 2026-12-22 决定）")
                 elif confirmed:
-                    desc = "、".join(
-                        f"{port}({banner or '无 banner'})" for port, banner in confirmed)
-                    info.append(f"公网出口 {pubip}，22/21 开放:{desc}")
-                    if "OpenSSH" in desc:
-                        who = "，banner 为 OpenSSH（Mac mini SSH），但不在常设白名单条件内（白名单只放行单独的22+OpenSSH）"
-                    elif "dropbear" in desc:
-                        who = "，banner 为 dropbear，疑似路由器被映射到公网"
-                    else:
-                        who = ""
+                    c_desc = "、".join(
+                        f"{p}({b or '空banner'})" for p, b in confirmed)
+                    hints = []
+                    if any(isinstance(b, str) and "dropbear" in b.lower()
+                           for _, b in confirmed):
+                        hints.append("含 dropbear 疑似路由器被映射")
+                    if any(p == 21 for p, _ in confirmed):
+                        hints.append("含 21(FTP)")
+                    if any(isinstance(b, str) and "OpenSSH" in b
+                           for _, b in confirmed):
+                        hints.append("含 OpenSSH 但端口组合不在白名单内")
+                    hint_text = f"（{'；'.join(hints)}）" if hints else ""
                     problems.append(
-                        f"家庭公网出口 {pubip} 端口 {desc} 对外开放（复测确认）{who}")
+                        f"家庭公网出口 {pubip} 异常开放端口：{c_desc}{hint_text}")
                 elif not transient:
-                    info.append(f"公网出口 {pubip}，22/21 关闭")
+                    info.append(f"公网出口 {pubip}，22/21/2222 关闭")
             else:
                 info.append("公网出口 IP 取不到，探针降级")
         sig = sig_of(problems) if problems else ""
