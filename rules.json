@@ -21,6 +21,9 @@
     },
     "backup-watch": {
       "name": "备份巡视"
+    },
+    "ax3600-log-watch": {
+      "name": "AX3600 日志巡视"
     }
   },
   "agents": {
@@ -321,6 +324,16 @@
       "command": [
         "/usr/bin/python3",
         "/home/ubuntu/Ops/scripts/backup/backup_freshness_check.py"
+      ],
+      "access": "read"
+    },
+    "ax3600-log-watch": {
+      "name": "AX3600 日志巡视脚本",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/ax3600-log-watch/ax3600_log_watch.py"
       ],
       "access": "read"
     }
@@ -769,6 +782,35 @@
         "types": [
           "backup.failed",
           "backup.overdue"
+        ]
+      }
+    },
+    {
+      "name": "AX3600 日志巡视",
+      "when": {
+        "cron": "*/5 * * * *"
+      },
+      "to": "ax3600-log-watch",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/ax3600-log-watch",
+      "group": "ax3600-log-watch",
+      "tell": "needed",
+      "emits": {
+        "source": "ax3600-log-watch",
+        "types": [
+          "ax3600.log.alert"
+        ]
+      }
+    },
+    {
+      "name": "AX3600 日志异常派 Muse 排查",
+      "to": "muse-inbox-enqueue",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/muse-inbox",
+      "group": "ax3600-log-patrol",
+      "tell": "needed",
+      "when": {
+        "source": "ax3600-log-watch",
+        "types": [
+          "ax3600.log.alert"
         ]
       }
     }
