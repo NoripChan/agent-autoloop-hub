@@ -189,6 +189,32 @@ class Ax3600LogWatchTest(unittest.TestCase):
         self.assertIn("测试", payload["notice"][0]["text"])
         self.assertIn("已派 Muse 排查（投递箱，任一 Muse 领取）", payload["notice"][0]["text"])
 
+    def test_fw_drop_daily_scan_saturation_does_not_alert(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        lines = "".join(f"kernel: drop wan in packet {i}\n" for i in range(52))
+        self._write_log(lines, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        self.assertIsNone(_extract_autoloop_payload(out))
+
+    def test_fw_drop_at_new_threshold_alerts(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        lines = "".join(f"kernel: drop wan in packet {i}\n" for i in range(100))
+        self._write_log(lines, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        payload = _extract_autoloop_payload(out)
+        self.assertIsNotNone(payload)
+        self.assertEqual([e["subject"] for e in payload["events"]], ["fw-drop-surge"])
+
 
 if __name__ == "__main__":
     unittest.main()

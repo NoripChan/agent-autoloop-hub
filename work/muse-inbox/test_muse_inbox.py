@@ -197,6 +197,96 @@ class MuseInboxDecisionTest(unittest.TestCase):
         self.assertIn("P0 故障排查", task["title"])
         self.assertIn("docker 容器退出", task["detail"])
 
+    def test_ax3600_log_alert_patrol_events_enqueue_for_any_muse(self):
+        cases = [
+            ("stale", "日志停更或缺失"),
+            ("password-login", "检测到密码登录成功"),
+            ("auth-failure", "认证失败集中出现"),
+            ("pubkey-failure", "公钥认证失败集中出现"),
+            ("fw-drop-surge", "WAN 入站丢包激增"),
+        ]
+        for subject, label in cases:
+            with self.subTest(subject=subject):
+                if self.store.exists():
+                    self.store.unlink()
+                event_id = f"evt-ax3600-{subject}"
+                summary = f"摘要：AX3600 告警 {subject}"
+                detail = f"详情：命中告警类型 {subject}"
+                payload = {
+                    "events": [
+                        {
+                            "id": event_id,
+                            "type": "ax3600.log.alert",
+                            "source": "ax3600-log-watch",
+                            "subject": subject,
+                            "summary": summary,
+                            "detail": detail,
+                            "link": "",
+                        }
+                    ],
+                    "answers": [],
+                }
+                self.context.write_text(
+                    json.dumps(payload, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+                res = self.run_cli("enqueue-from-context")
+                self.assertIn("已投递", res.stdout)
+                tasks = json.loads(self.store.read_text(encoding="utf-8"))["tasks"]
+                self.assertEqual(len(tasks), 1)
+                task = next(iter(tasks.values()))
+                self.assertEqual(task["id"], f"patrol-ax3600-{subject}-{event_id}")
+                self.assertEqual(task["assignee"], "any")
+                self.assertEqual(task["created_by"], "ax3600-log-watch")
+                self.assertEqual(task["title"], f"AX3600 日志告警排查：{label}")
+                self.assertIn(summary, task["detail"])
+                self.assertIn(detail, task["detail"])
+                self.assertIn("/var/log/ax3600/ax3600.log", task["detail"])
+                self.assertIn("Tailscale", task["detail"])
+                self.assertIn("needs-decision", task["detail"])
+                self.assertIn("--option", task["detail"])
+                self.assertIn("不要把这件巡检活转派给其他 AI Agent", task["detail"])
+
+                dup_res = self.run_cli("enqueue-from-context")
+                self.assertIn("重复投递已忽略", dup_res.stdout)
+                tasks_after = json.loads(self.store.read_text(encoding="utf-8"))["tasks"]
+                self.assertEqual(len(tasks_after), 1)
+
+    def test_ax3600_test_subject_and_wrong_source_do_not_enqueue(self):
+        ignored_cases = [
+            ("evt-ax3600-test", "ax3600-log-watch", "test"),
+            ("evt-ax3600-bad-src", "someone-else", "auth-failure"),
+        ]
+        for event_id, source, subject in ignored_cases:
+            with self.subTest(source=source, subject=subject):
+                if self.store.exists():
+                    self.store.unlink()
+                payload = {
+                    "events": [
+                        {
+                            "id": event_id,
+                            "type": "ax3600.log.alert",
+                            "source": source,
+                            "subject": subject,
+                            "summary": f"摘要：{subject}",
+                            "detail": f"详情：{subject}",
+                            "link": "",
+                        }
+                    ],
+                    "answers": [],
+                }
+                self.context.write_text(
+                    json.dumps(payload, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+                res = self.run_cli("enqueue-from-context")
+                self.assertIn("忽略未知类型 ax3600.log.alert", res.stdout)
+                if self.store.exists():
+                    tasks = json.loads(self.store.read_text(encoding="utf-8"))["tasks"]
+                    self.assertEqual(tasks, {})
+
 
 if __name__ == "__main__":
     unittest.main()
