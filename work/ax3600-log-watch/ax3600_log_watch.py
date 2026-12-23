@@ -31,7 +31,10 @@ FW_DROP_PATTERN = "drop wan in"
 
 AUTH_FAILURE_THRESHOLD = 3
 PUBKEY_FAILURE_THRESHOLD = 10
-FW_DROP_THRESHOLD = 45
+# 实测路由器防火墙丢弃日志限速 10 条/分钟，5 分钟日常公网扫描饱和约 49-52 条；
+# 阈值须远高于饱和值才不会被日常扫描误触发。100 相当于 20 条/分钟，当前限速下实际不会触发，
+# 真实洪泛不能靠限速后的日志计数判断；若日后调高路由器日志限速，此阈值才重新有意义。
+FW_DROP_THRESHOLD = 100
 
 ALERT_LABELS = {
     "stale": "日志停更或缺失",
