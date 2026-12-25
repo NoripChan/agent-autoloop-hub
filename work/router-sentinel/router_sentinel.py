@@ -47,13 +47,15 @@ MUTE_SEC = 24 * 3600      # "不用管": no notices/asks for this router for 24h
 # short, dropbear rejects long exec commands (2026-12-17: 1151 chars
 # got "exec request failed on channel 0", sentinel reported no output).
 
+# fail2ban was uninstalled by the user on 2026-12-25; do not check it.
+# extra covers dropbear log, public IP, and telemetry guard report.
 ROUTERS = {
     "r2d": dict(name="R2D", host="mi-router-r2d-22.noripchan.dpdns.org", user="root",
                 key=str(HOME / ".ssh/id_rsa_r2d"), log="/data/usr/log/messages",
-                disks=["/", "/data"], f2b=True),
+                disks=["/", "/data"], extra=True),
     "mini": dict(name="Mini", host="router-mini-ssh.noripchan.dpdns.org", user="admin",
                  key=str(HOME / "Ops/keys/xioami-router-mini-ssh-key/id_rsa_192.168.31.222"),
-                 log="/tmp/syslog.log", disks=["/tmp"], f2b=False),
+                 log="/tmp/syslog.log", disks=["/tmp"], extra=False),
 }
 
 def load_env():
@@ -466,10 +468,8 @@ def check_router(key, r, st, env):
     problems, info = [], []
     disks = " ".join(r["disks"])
     extra = ""
-    if r["f2b"]:
-        extra = ("echo ---F2B---; /opt/bin/fail2ban-client -s /data/fail2ban/fail2ban.sock status dropbear 2>&1; "
-                 "echo ---F2BLOG---; tail -n 200 /userdisk/data/fail2ban-log/fail2ban.log 2>/dev/null; "
-                 "echo ---DROPLOG---; tail -n 100 /data/usr/log/dropbear.log 2>/dev/null; "
+    if r["extra"]:
+        extra = ("echo ---DROPLOG---; tail -n 100 /data/usr/log/dropbear.log 2>/dev/null; "
                  "echo ---PUBIP---; curl -s -m 8 http://ip.3322.net; echo; "
                  "/data/telemetry-guard/guard.sh --report")
     # mini flashless since 2026-12-17: no USB disk, cf-probe retired,
@@ -518,20 +518,7 @@ def check_router(key, r, st, env):
     else:
         st["lowconf_streak"] = 0
     pubip = None
-    if r["f2b"]:
-        m = re.search(r"Currently banned:\s*(\d+)", "\n".join(sec.get("F2B", [])))
-        if m:
-            info.append(f"fail2ban 当前封禁 {m.group(1)}")
-        else:
-            problems.append("fail2ban 查询无结果（服务可能没在跑）")
-        flines = [l for l in sec.get("F2BLOG", []) if l.strip()]
-        fnew = tail_after(flines, st.get("f2b_last_line", ""))
-        if flines:
-            st["f2b_last_line"] = flines[-1]
-        bans = [l for l in fnew if re.search(r"\b(Ban|Unban)\b|ERROR|CRITICAL", l)]
-        info.append(f"fail2ban 日志新 {len(bans)} 条")
-        for b in bans[:5]:
-            problems.append(f"fail2ban：{b[-140:]}")
+    if r["extra"]:
         dlines = [l for l in sec.get("DROPLOG", []) if l.strip()]
         dnew = tail_after(dlines, st.get("drop_last_line", ""))
         if dlines:

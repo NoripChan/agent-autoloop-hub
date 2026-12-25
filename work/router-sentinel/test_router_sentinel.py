@@ -277,3 +277,66 @@ assert sentinel.public_ssh22_allowed([(22, "SSH-2.0-OpenSSH_9.9")]) is True
 assert sentinel.public_ssh22_allowed([(2222, "SSH-2.0-OpenSSH_9.9")]) is True
 assert not hasattr(sentinel, "DMZ_ALLOW_UNTIL")
 print("standing public port allowlist tests OK")
+
+
+# --- fail2ban removed 2026-12-25 (user uninstalled it on R2D):
+# no F2B section must not alarm; DROPLOG/PUBIP/guard checks survive ---
+_orig_ssh_run = sentinel.ssh_run
+try:
+    captured = {}
+
+    def _mock_ssh_lan(r, cmd, *args, **kwargs):
+        captured["cmd"] = cmd
+        return (
+            "---UPTIME---\n"
+            "100000.0 90000.0\n"
+            "---DF---\n"
+            "Filesystem 1K-blocks Used Available Use% Mounted on\n"
+            "/dev/sda1 1000 100 900 10% /data\n"
+            "---LOG---\n"
+            "kernel: harmless informational line\n"
+            "---DROPLOG---\n"
+            "auth succeeded for root from 192.168.31.5:1234\n"
+            "---PUBIP---\n"
+            "1.2.3.4\n"
+            "---BANNED---\n"
+            "---GUARDLOG---\n"
+        )
+
+    sentinel.ssh_run = _mock_ssh_lan
+    problems, info, pubip = sentinel.check_router("r2d", sentinel.ROUTERS["r2d"], {}, {})
+    assert problems == [], f"expected no problems, got: {problems}"
+    assert pubip == "1.2.3.4", f"expected pubip 1.2.3.4, got: {pubip}"
+    cmd = captured["cmd"]
+    assert "---DROPLOG---" in cmd, f"missing ---DROPLOG--- in cmd: {cmd}"
+    assert "---PUBIP---" in cmd, f"missing ---PUBIP--- in cmd: {cmd}"
+    assert "telemetry-guard/guard.sh --report" in cmd, f"missing guard.sh --report in cmd: {cmd}"
+    assert "fail2ban" not in cmd, f"unexpected fail2ban in cmd: {cmd}"
+    assert "F2B" not in cmd, f"unexpected F2B in cmd: {cmd}"
+    assert "f2b" not in cmd, f"unexpected f2b in cmd: {cmd}"
+
+    def _mock_ssh_public(r, cmd, *args, **kwargs):
+        return (
+            "---UPTIME---\n"
+            "100000.0 90000.0\n"
+            "---DF---\n"
+            "Filesystem 1K-blocks Used Available Use% Mounted on\n"
+            "/dev/sda1 1000 100 900 10% /data\n"
+            "---LOG---\n"
+            "kernel: harmless informational line\n"
+            "---DROPLOG---\n"
+            "auth succeeded for root from 8.8.8.8:1234\n"
+            "---PUBIP---\n"
+            "1.2.3.4\n"
+            "---BANNED---\n"
+            "---GUARDLOG---\n"
+        )
+
+    sentinel.ssh_run = _mock_ssh_public
+    problems, info, pubip = sentinel.check_router("r2d", sentinel.ROUTERS["r2d"], {}, {})
+    assert len(problems) == 1, f"expected 1 problem, got: {problems}"
+    assert "8.8.8.8" in problems[0] and "SSH 登录成功" in problems[0], f"unexpected problem: {problems[0]}"
+finally:
+    sentinel.ssh_run = _orig_ssh_run
+
+print("fail2ban removal tests OK")
