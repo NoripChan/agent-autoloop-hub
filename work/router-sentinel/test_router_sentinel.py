@@ -192,6 +192,17 @@ assert not sentinel.is_log_hit(
     "2026-12-16T19:37:51+08:00 (none) PPOC/mald[1068]: [MQTT ERROR 1797413555 "
     "/ma_get_server_config_task.c:56]: Unable to request server config: "
     "Failed connect to api.miwifi.com:80")
+# sysapihttpd intentionally stopped 2026-12-27: its two exact
+# TaskMonitor stop-failure lines are noise, other services still hit.
+assert not sentinel.is_log_hit(
+    "2026-12-27T03:00:01+08:00 (none) TaskMonitor[Tool]: [28184]: "
+    "TaskMonitorServer return failed !")
+assert not sentinel.is_log_hit(
+    "2026-12-27T03:00:01+08:00 (none) TaskMonitor[Tool]: [28184]: "
+    "TaskmonitorTool cmd(sysapihttpd  stop) return failed!!")
+assert sentinel.is_log_hit(
+    "2026-12-27T03:00:01+08:00 (none) TaskMonitor[Tool]: [28184]: "
+    "TaskmonitorTool cmd(smbd stop) return failed!!")
 for hard in ("dropbear[1]: authentication failure for root",
              "kernel: USB disconnect, device number 2",
              "EXT4-fs (loop0): Remounting filesystem read-only",
