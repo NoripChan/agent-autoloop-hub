@@ -24,6 +24,9 @@
     },
     "ax3600-log-watch": {
       "name": "AX3600 日志巡视"
+    },
+    "phone-tunnel-watch": {
+      "name": "一加11隧道巡视"
     }
   },
   "agents": {
@@ -344,6 +347,26 @@
       "command": [
         "/usr/bin/python3",
         "/home/ubuntu/.agent-autoloop/work/ax3600-log-watch/notify_banip.py"
+      ],
+      "access": "read"
+    },
+    "phone-tunnel-watch": {
+      "name": "一加11隧道巡视脚本",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/phone-tunnel-watch/phone_tunnel_watch.py"
+      ],
+      "access": "read"
+    },
+    "phone-tunnel-notify": {
+      "name": "一加11隧道告警通知",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/phone-tunnel-watch/notify_phone_tunnel.py"
       ],
       "access": "read"
     }
@@ -835,6 +858,37 @@
         "source": "ax3600-log-watch",
         "types": [
           "ax3600.banip.ban"
+        ]
+      }
+    },
+    {
+      "name": "一加11隧道巡视",
+      "when": {
+        "cron": "*/5 * * * *"
+      },
+      "to": "phone-tunnel-watch",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/phone-tunnel-watch",
+      "group": "phone-tunnel-watch",
+      "tell": "needed",
+      "emits": {
+        "source": "phone-tunnel-watch",
+        "types": [
+          "phone.tunnel.down",
+          "phone.tunnel.up"
+        ]
+      }
+    },
+    {
+      "name": "一加11隧道告警",
+      "to": "phone-tunnel-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/phone-tunnel-watch",
+      "group": "phone-tunnel-notice",
+      "tell": "always",
+      "when": {
+        "source": "phone-tunnel-watch",
+        "types": [
+          "phone.tunnel.down",
+          "phone.tunnel.up"
         ]
       }
     }
