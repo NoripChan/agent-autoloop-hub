@@ -336,6 +336,16 @@
         "/home/ubuntu/.agent-autoloop/work/ax3600-log-watch/ax3600_log_watch.py"
       ],
       "access": "read"
+    },
+    "ax3600-banip-notify": {
+      "name": "AX3600 banIP 封禁通知",
+      "worker": "v2ray",
+      "use": "command",
+      "command": [
+        "/usr/bin/python3",
+        "/home/ubuntu/.agent-autoloop/work/ax3600-log-watch/notify_banip.py"
+      ],
+      "access": "read"
     }
   },
   "channels": {
@@ -797,7 +807,8 @@
       "emits": {
         "source": "ax3600-log-watch",
         "types": [
-          "ax3600.log.alert"
+          "ax3600.log.alert",
+          "ax3600.banip.ban"
         ]
       }
     },
@@ -811,6 +822,19 @@
         "source": "ax3600-log-watch",
         "types": [
           "ax3600.log.alert"
+        ]
+      }
+    },
+    {
+      "name": "AX3600 banIP 封禁通知",
+      "to": "ax3600-banip-notify",
+      "cwd": "/home/ubuntu/.agent-autoloop/work/ax3600-log-watch",
+      "group": "ax3600-banip-notice",
+      "tell": "always",
+      "when": {
+        "source": "ax3600-log-watch",
+        "types": [
+          "ax3600.banip.ban"
         ]
       }
     }

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import ax3600_log_watch as watcher
+import notify_banip
 
 
 def _extract_autoloop_payload(output: str):
@@ -214,6 +215,178 @@ class Ax3600LogWatchTest(unittest.TestCase):
         payload = _extract_autoloop_payload(out)
         self.assertIsNotNone(payload)
         self.assertEqual([e["subject"] for e in payload["events"]], ["fw-drop-surge"])
+
+    def test_banip_single_ban_emits_event_without_notice(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        line = (
+            "Dec 27 12:31:35 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n"
+        )
+        self._write_log(line, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("做完了："))
+        payload = _extract_autoloop_payload(out)
+        self.assertIsNotNone(payload)
+        self.assertNotIn("notice", payload)
+        self.assertEqual(len(payload["events"]), 1)
+        ev = payload["events"][0]
+        self.assertEqual(ev["type"], "ax3600.banip.ban")
+        self.assertEqual(ev["subject"], "banip-ban")
+        self.assertEqual(ev["link"], "")
+        self.assertRegex(ev["id"], r"^ax3600-banip-ban-\d{12}-[0-9a-f]{8}$")
+        self.assertIn("6h", ev["summary"])
+        self.assertIn("35.212.152.115", ev["detail"])
+        self.assertIn("6h", ev["detail"])
+
+    def test_banip_multiple_dedup_ipv4_ipv6_and_range(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        lines = (
+            "Dec 27 12:31:35 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n"
+            "Dec 27 12:31:36 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '240e:378:xxxx::1' (cnt: 5, expiry: 6h) to blocklist.v6 Set\n"
+            "Dec 27 12:31:37 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP range '203.0.113.0-203.0.113.255' (source: example, expiry: 6h) to blocklist.v4 set\n"
+            "Dec 27 12:31:38 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 6, expiry: 6h) to blocklist.v4 Set\n"
+        )
+        self._write_log(lines, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        payload = _extract_autoloop_payload(out)
+        self.assertIsNotNone(payload)
+        self.assertNotIn("notice", payload)
+        self.assertEqual(len(payload["events"]), 1)
+        ev = payload["events"][0]
+        self.assertIn("3 个 IP", ev["summary"])
+        detail_lines = ev["detail"].splitlines()
+        self.assertEqual(len(detail_lines), 3)
+        self.assertTrue(detail_lines[0].startswith("35.212.152.115"))
+        self.assertTrue(detail_lines[1].startswith("240e:378:xxxx::1"))
+        self.assertTrue(detail_lines[2].startswith("203.0.113.0-203.0.113.255"))
+
+    def test_banip_non_ban_lines_ignored(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        lines = (
+            "Dec 27 12:30:01 ax3600 banIP-2.0.1-r2[100]: add IPv4 interface 'wan' to config\n"
+            "Dec 27 12:30:01 ax3600 banIP-2.0.1-r2[100]: add IPv6 interface 'wan_6' to config\n"
+            "Dec 27 12:30:02 ax3600 banIP-2.0.1-r2[100]: add uplink '59.60.25.64' to local allowlist\n"
+            "Dec 27 12:30:02 ax3600 banIP-2.0.1-r2[100]: initialize banIP nftables namespace\n"
+            "Dec 27 12:30:03 ax3600 banIP-2.0.1-r2[100]: start banIP log service\n"
+        )
+        self._write_log(lines, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        self.assertIsNone(_extract_autoloop_payload(out))
+
+    def test_banip_and_auth_failure_same_round(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        lines = (
+            "Failed password for a\n"
+            "Invalid user b\n"
+            "authentication failure\n"
+            "Dec 27 12:31:35 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n"
+        )
+        self._write_log(lines, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        payload = _extract_autoloop_payload(out)
+        self.assertIsNotNone(payload)
+        types = [e["type"] for e in payload["events"]]
+        self.assertIn("ax3600.log.alert", types)
+        self.assertIn("ax3600.banip.ban", types)
+        self.assertIn("notice", payload)
+        notice_text = payload["notice"][0]["text"]
+        self.assertIn("auth-failure", notice_text)
+        self.assertNotIn("banip-ban", notice_text)
+
+    def test_banip_second_round_no_new_lines_no_repeat(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        line = (
+            "Dec 27 12:31:35 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n"
+        )
+        self._write_log(line, mtime=t1, mode="a")
+        _, out1 = self._run(t1)
+        self.assertIsNotNone(_extract_autoloop_payload(out1))
+
+        t2 = t1 + 60
+        _, out2 = self._run(t2)
+        self.assertIsNone(_extract_autoloop_payload(out2))
+
+    def test_banip_no_cooldown_for_new_ip_within_hour(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        self._write_log(
+            "Dec 27 12:31:35 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n",
+            mtime=t1,
+            mode="a",
+        )
+        _, out1 = self._run(t1)
+        p1 = _extract_autoloop_payload(out1)
+        self.assertIsNotNone(p1)
+
+        t2 = t1 + 300
+        self._write_log(
+            "Dec 27 12:36:35 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '198.51.100.7' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n",
+            mtime=t2,
+            mode="a",
+        )
+        _, out2 = self._run(t2)
+        p2 = _extract_autoloop_payload(out2)
+        self.assertIsNotNone(p2)
+        self.assertNotEqual(p1["events"][0]["id"], p2["events"][0]["id"])
+        self.assertIn("198.51.100.7", p2["events"][0]["detail"])
+
+    def test_notify_banip_build_notice_normal_and_fallback(self):
+        events = [
+            {
+                "id": "ax3600-banip-ban-202612271231-deadbeef",
+                "type": "ax3600.banip.ban",
+                "subject": "banip-ban",
+                "summary": "banIP 自动封禁 1 个 IP（6h）",
+                "detail": "35.212.152.115 (expiry: 6h, cnt: 5)",
+                "link": "",
+            }
+        ]
+        card = notify_banip.build_notice(events)
+        self.assertEqual(card["notice"][0]["title"], "AX3600 banIP 自动封禁")
+        text = card["notice"][0]["text"]
+        self.assertIn("35.212.152.115", text)
+        self.assertIn("这是自动处置通知，未派 Muse 排查", text)
+        self.assertLessEqual(len(text), 1500)
+
+        fallback = notify_banip.build_notice([])
+        self.assertEqual(fallback["notice"][0]["title"], "AX3600 banIP 自动封禁")
+        self.assertIn("未能读取到封禁详情", fallback["notice"][0]["text"])
+        self.assertIn("这是自动处置通知，未派 Muse 排查", fallback["notice"][0]["text"])
 
 
 if __name__ == "__main__":

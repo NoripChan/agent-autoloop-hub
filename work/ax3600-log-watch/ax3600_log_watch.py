@@ -2,8 +2,10 @@
 """AX3600 remote log watcher for zero-token 5-minute patrol."""
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -16,6 +18,9 @@ DEFAULT_STALE_SECONDS = 900
 COOLDOWN_SECONDS = 3600
 
 ALERT_EVENT_TYPE = "ax3600.log.alert"
+BANIP_EVENT_TYPE = "ax3600.banip.ban"
+BANIP_SUBJECT = "banip-ban"
+BANIP_MAX_DETAIL_ITEMS = 20
 
 AUTH_FAILURE_PATTERNS = (
     "Failed password",
@@ -28,6 +33,12 @@ PASSWORD_LOGIN_PATTERNS = (
 )
 PUBKEY_FAILURE_PATTERN = "Failed publickey"
 FW_DROP_PATTERN = "drop wan in"
+
+BANIP_ADD_RE = re.compile(
+    r"\badd IP(?:\s+range)?\s+'([^']+)'\s*\(([^)]*)\)\s+to\s+blocklist\.v[46]\s+[Ss]et\b"
+)
+BANIP_CNT_RE = re.compile(r"\bcnt:\s*(\d+)")
+BANIP_EXPIRY_RE = re.compile(r"\bexpiry:\s*([^,)\s]+)")
 
 AUTH_FAILURE_THRESHOLD = 3
 PUBKEY_FAILURE_THRESHOLD = 10
@@ -91,6 +102,10 @@ def _date_hour(now_ts: float) -> str:
     return time.strftime("%Y%m%d%H", time.gmtime(now_ts))
 
 
+def _date_minute(now_ts: float) -> str:
+    return time.strftime("%Y%m%d%H%M", time.gmtime(now_ts))
+
+
 def _is_in_cooldown(last_alerts: Dict[str, Any], kind: str, now_ts: float) -> bool:
     last_ts = last_alerts.get(kind)
     if not isinstance(last_ts, (int, float)):
@@ -117,6 +132,71 @@ def _scan_lines(lines: Sequence[str]) -> Dict[str, int]:
     return counts
 
 
+def parse_banip_bans(lines: Sequence[str]) -> List[Dict[str, Optional[str]]]:
+    """Extract unique banIP ban entries preserving first-seen order."""
+    bans: List[Dict[str, Optional[str]]] = []
+    seen = set()
+    for line in lines:
+        match = BANIP_ADD_RE.search(line)
+        if not match:
+            continue
+        target = match.group(1).strip()
+        if not target or target in seen:
+            continue
+        seen.add(target)
+        meta = match.group(2)
+        cnt_match = BANIP_CNT_RE.search(meta)
+        expiry_match = BANIP_EXPIRY_RE.search(meta)
+        bans.append({
+            "target": target,
+            "expiry": expiry_match.group(1).strip() if expiry_match else None,
+            "cnt": cnt_match.group(1).strip() if cnt_match else None,
+        })
+    return bans
+
+
+def _build_banip_event(
+    bans: Sequence[Dict[str, Optional[str]]],
+    now_ts: float,
+) -> Dict[str, str]:
+    targets = [str(item["target"]) for item in bans]
+    digest_input = f"{now_ts:.6f}|" + ",".join(targets)
+    short_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:8]
+    event_id = f"ax3600-banip-ban-{_date_minute(now_ts)}-{short_hash}"
+
+    expiries = {item.get("expiry") for item in bans if item.get("expiry")}
+    if len(expiries) == 1 and all(item.get("expiry") for item in bans):
+        only_expiry = next(iter(expiries))
+        summary = f"banIP 自动封禁 {len(bans)} 个 IP（{only_expiry}）"
+    else:
+        summary = f"banIP 自动封禁 {len(bans)} 个 IP"
+
+    detail_lines: List[str] = []
+    for item in bans[:BANIP_MAX_DETAIL_ITEMS]:
+        parts: List[str] = [str(item["target"])]
+        expiry = item.get("expiry")
+        cnt = item.get("cnt")
+        if expiry:
+            parts.append(f"expiry: {expiry}")
+        if cnt is not None:
+            parts.append(f"cnt: {cnt}")
+        if len(parts) == 1:
+            detail_lines.append(parts[0])
+        else:
+            detail_lines.append(f"{parts[0]} ({', '.join(parts[1:])})")
+    if len(bans) > BANIP_MAX_DETAIL_ITEMS:
+        detail_lines.append(f"另有 {len(bans) - BANIP_MAX_DETAIL_ITEMS} 个")
+
+    return {
+        "id": event_id,
+        "type": BANIP_EVENT_TYPE,
+        "subject": BANIP_SUBJECT,
+        "summary": summary,
+        "detail": "\n".join(detail_lines),
+        "link": "",
+    }
+
+
 def _build_event(kind: str, summary: str, detail: str, now_ts: float) -> Dict[str, str]:
     return {
         "id": f"ax3600-log-{kind}-{_date_hour(now_ts)}",
@@ -128,16 +208,19 @@ def _build_event(kind: str, summary: str, detail: str, now_ts: float) -> Dict[st
     }
 
 
-def _emit_autoloop(events: List[Dict[str, str]], title: str, text: str) -> None:
-    payload = {
-        "events": events,
-        "notice": [
+def _emit_autoloop(
+    events: List[Dict[str, str]],
+    title: Optional[str] = None,
+    text: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {"events": events}
+    if title is not None and text is not None:
+        payload["notice"] = [
             {
                 "title": title,
                 "text": text,
             }
-        ],
-    }
+        ]
     print("```agent-autoloop")
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     print("```")
@@ -163,6 +246,7 @@ def evaluate_alerts(
     """Return (events_to_emit, new_state, new_lines_scanned)."""
     last_alerts = dict(state.get("last_alerts") or {})
     triggered: List[Tuple[str, str, str]] = []
+    banip_bans: List[Dict[str, Optional[str]]] = []
     scanned_count = 0
 
     if not log_path.exists():
@@ -211,6 +295,7 @@ def evaluate_alerts(
                 new_lines = text.splitlines()
                 scanned_count = len(new_lines)
             counts = _scan_lines(new_lines)
+            banip_bans = parse_banip_bans(new_lines)
             if counts["password-login"] >= 1:
                 triggered.append((
                     "password-login",
@@ -248,6 +333,10 @@ def evaluate_alerts(
             continue
         events.append(_build_event(kind, summary, detail, now_ts))
         last_alerts[kind] = now_ts
+
+    # banIP 封禁为自动处置，不走 1 小时冷却；每轮最多聚合 1 个事件
+    if banip_bans:
+        events.append(_build_banip_event(banip_bans, now_ts))
 
     new_state["last_alerts"] = last_alerts
     return events, new_state, scanned_count
@@ -294,13 +383,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"做完了：AX3600 日志巡视正常（扫描新行 {scanned_count} 条，无新告警）。")
         return 0
 
-    kinds = [ev["subject"] for ev in events]
+    normal_events = [ev for ev in events if ev.get("type") != BANIP_EVENT_TYPE]
+    banip_events = [ev for ev in events if ev.get("type") == BANIP_EVENT_TYPE]
+
+    if banip_events and not normal_events:
+        # 仅 banIP 封禁事件：只输出 events，不输出 notice（由 notify_banip.py 发卡避免双卡）
+        summary = banip_events[0].get("summary") or "banIP 自动封禁"
+        print(f"做完了：{summary}。")
+        _emit_autoloop(events)
+        return 0
+
+    kinds = [ev["subject"] for ev in normal_events]
     labels = [ALERT_LABELS.get(k, k) for k in kinds]
     summary_text = "、".join(labels)
-    print(f"做完了：AX3600 日志巡视发现异常告警（{len(events)} 项：{summary_text}）。")
+    print(f"做完了：AX3600 日志巡视发现异常告警（{len(normal_events)} 项：{summary_text}）。")
     title = f"AX3600 日志告警：{summary_text}"
     text = (
-        f"本轮巡视发现 {len(events)} 项告警（{', '.join(kinds)}），"
+        f"本轮巡视发现 {len(normal_events)} 项告警（{', '.join(kinds)}），"
         "已派 Muse 排查（投递箱，任一 Muse 领取）。"
     )
     _emit_autoloop(events, title, text)
