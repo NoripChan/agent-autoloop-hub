@@ -206,6 +206,9 @@ function workbenchHtml() {
 }
 
 function museInboxHtml() {
+  const FINISHED_STATUSES = new Set(["done", "decided", "failed"]);
+  const INITIAL_FINISHED_LIMIT = 10;
+
   let tasks = [];
   try {
     const d = JSON.parse(fs.readFileSync(INBOX_FILE, "utf8"));
@@ -230,8 +233,14 @@ function museInboxHtml() {
     + statuses.map(st => chip(st, statusLabels[st] || st, statusLabels[st] ? st : "", counts[st] || 0, statusTone(st))).join("")
     + `</div>`;
 
-  // 全部任务都渲染（不再只截最近 20 件），否则点某个状态时老任务会筛不到、看起来像没有
-  const items = tasks.map(t => {
+  // 全部任务都渲染（筛选要能筛到老任务），但已结默认折叠且只显示最近 10 件，
+  // 其余已结卡片先 hidden，点「显示更多已结任务」逐批放出；未结永远全显、默认展开。
+  let shownCount = 0;
+  let finishedSeen = 0;
+  let finishedShown = 0;
+  let finishedHidden = 0;
+
+  const items = tasks.map((t, idx) => {
     const who = labels[t.claimed_by] || labels[t.assignee] || t.assignee || "";
     const assigneeLabel = t.assignee ? (labels[t.assignee] || t.assignee) : "未指定";
     let whenText = "";
@@ -240,12 +249,31 @@ function museInboxHtml() {
       if (!Number.isNaN(dt.getTime())) whenText = when(dt.toISOString());
     }
     const st = t.status || "";
+    const isFinished = FINISHED_STATUSES.has(st);
     const tone = statusTone(st);
     const statusText = statusLabels[st] ? statusLabels[st] + "（" + st + "）" : (st || "未知");
     const detailRaw = t.detail ? String(t.detail) : "";
     const outcomeRaw = t.outcome ? String(t.outcome) : "";
 
-    return `<article class="card inbox-card ${tone}" data-inbox-status="${esc(st)}">
+    let cardHidden = false;
+    if (isFinished) {
+      finishedSeen += 1;
+      if (finishedSeen <= INITIAL_FINISHED_LIMIT) {
+        finishedShown += 1;
+        shownCount += 1;
+      } else {
+        finishedHidden += 1;
+        cardHidden = true;
+      }
+    } else {
+      shownCount += 1;
+    }
+
+    const bodyId = `inbox-body-${idx}`;
+    const toggleText = isFinished ? "展开详情" : "收起详情";
+    const expandedAttr = isFinished ? "false" : "true";
+
+    return `<article class="card inbox-card ${tone}${isFinished ? " is-collapsed" : ""}" data-inbox-status="${esc(st)}" data-inbox-finished="${isFinished ? "1" : "0"}"${cardHidden ? " hidden" : ""}>
 <header class="card-head">
   <div class="card-title-wrap">
     <b class="card-title">${esc(t.title || t.id)}</b>
@@ -253,8 +281,10 @@ function museInboxHtml() {
   <div class="card-meta">
     ${badgeHtml(statusText, tone)}
     ${whenText ? `<span class="meta-time">${ICONS.clock}<span>${esc(whenText)}</span></span>` : ""}
+    <button type="button" class="btn btn-ghost inbox-toggle" aria-expanded="${expandedAttr}" aria-controls="${bodyId}" onclick="toggleInboxCard(this)">${toggleText}</button>
   </div>
 </header>
+<div class="inbox-card-body" id="${bodyId}"${isFinished ? " hidden" : ""}>
 <div class="meta-pills">
   <span class="mono-pill">${esc(t.id)}</span>
   <span class="meta-pill">指派：${esc(assigneeLabel)}</span>
@@ -263,13 +293,19 @@ function museInboxHtml() {
 </div>
 ${bodyHtml(detailRaw)}
 ${outcomeRaw ? `<div class="result">${ICONS.check}<span><b>结果：</b>${esc(outcomeRaw)}</span></div>` : ""}
+</div>
 </article>`;
   }).join("");
 
+  const noteText = `显示 ${shownCount} / ${tasks.length} 件，未结全显、已结显示最近 ${finishedShown} 件`
+    + (finishedHidden > 0 ? `，还有 ${finishedHidden} 件已结未显示` : "")
+    + "；点上面的标签按状态筛选";
+
   const html = chips
-    + `<p class="filter-note" id="inbox-filter-note">显示全部 ${tasks.length} 件，点上面的标签按状态筛选</p>`
+    + `<p class="filter-note" id="inbox-filter-note">${esc(noteText)}</p>`
     + `<div id="inbox-items">${items}</div>`
-    + `<p class="empty" id="inbox-filter-empty"${tasks.length ? " hidden" : ""}>该状态暂无任务</p>`;
+    + `<button type="button" class="btn btn-ghost" id="inbox-load-more" onclick="loadMoreInbox()"${finishedHidden > 0 ? "" : " hidden"}>显示更多已结任务（还有 ${finishedHidden} 件）</button>`
+    + `<p class="empty" id="inbox-filter-empty"${shownCount ? " hidden" : ""}>该状态暂无任务</p>`;
 
   return { count: tasks.length, html };
 }
@@ -1078,6 +1114,58 @@ pre.card-body:empty { display: none; }
   font-size: 13px;
 }
 
+article.card[hidden],
+.inbox-card-body[hidden],
+#inbox-load-more[hidden],
+#inbox-filter-empty[hidden] {
+  display: none;
+}
+
+.inbox-toggle {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+
+.inbox-toggle:hover,
+.inbox-toggle:focus-visible {
+  color: var(--text);
+  background: var(--surface-muted);
+}
+
+article.card.inbox-card.is-collapsed {
+  padding-top: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 8px;
+}
+
+article.card.inbox-card.is-collapsed .card-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+#inbox-load-more {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 12px;
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--surface-muted);
+}
+
+@media (max-width: 600px) {
+  /* 手机上徽标+时间+折叠按钮一行放不下，标题与元信息上下排，按钮不被挤出卡片 */
+  .inbox-card .card-head { flex-direction: column; }
+  .inbox-card .card-title-wrap { flex: none; }
+  .inbox-card .card-meta { justify-content: flex-start; }
+}
+
 .result {
   display: flex;
   align-items: flex-start;
@@ -1528,6 +1616,110 @@ function toggleBody(btn) {
     if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
   }
 }
+var inboxViewState = { status: 'all', finishedLimit: 10 };
+
+function applyInboxView() {
+  var status = inboxViewState.status;
+  var limit = inboxViewState.finishedLimit;
+  var cards = document.querySelectorAll('#inbox-items article[data-inbox-status]');
+  var matched = 0;
+  var shown = 0;
+  var finishedShown = 0;
+  var finishedHidden = 0;
+  var finishedSeen = 0;
+
+  for (var i = 0; i < cards.length; i++) {
+    var card = cards[i];
+    var cardStatus = card.getAttribute('data-inbox-status') || '';
+    var isMatch = status === 'all' || cardStatus === status;
+    if (!isMatch) {
+      card.hidden = true;
+      continue;
+    }
+
+    matched += 1;
+    var isFinished = card.getAttribute('data-inbox-finished') === '1';
+    if (isFinished) {
+      finishedSeen += 1;
+      if (finishedSeen <= limit) {
+        card.hidden = false;
+        shown += 1;
+        finishedShown += 1;
+      } else {
+        card.hidden = true;
+        finishedHidden += 1;
+      }
+    } else {
+      card.hidden = false;
+      shown += 1;
+    }
+  }
+
+  var chips = document.querySelectorAll('[data-inbox-filter]');
+  for (var j = 0; j < chips.length; j++) {
+    var chip = chips[j];
+    var active = (chip.getAttribute('data-inbox-filter') || '') === status;
+    chip.classList.toggle('active', active);
+    chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+
+  var note = document.getElementById('inbox-filter-note');
+  if (note) {
+    if (status === 'all') {
+      note.textContent =
+        '显示 ' + shown + ' / ' + matched + ' 件，未结全显、已结显示最近 ' + finishedShown + ' 件' +
+        (finishedHidden > 0 ? '，还有 ' + finishedHidden + ' 件已结未显示' : '') +
+        '；点上面的标签按状态筛选';
+    } else {
+      note.textContent =
+        '显示 ' + shown + ' / ' + matched + ' 件' +
+        (finishedHidden > 0 ? '，还有 ' + finishedHidden + ' 件已结未显示' : '') +
+        '；点「全部」看所有状态';
+    }
+  }
+
+  var empty = document.getElementById('inbox-filter-empty');
+  if (empty) {
+    empty.hidden = shown > 0;
+  }
+
+  var moreBtn = document.getElementById('inbox-load-more');
+  if (moreBtn) {
+    moreBtn.hidden = finishedHidden <= 0;
+    moreBtn.textContent = '显示更多已结任务（还有 ' + finishedHidden + ' 件）';
+  }
+}
+
+function filterInbox(status) {
+  inboxViewState.status = status === null || status === undefined ? 'all' : String(status);
+  inboxViewState.finishedLimit = 10;
+  applyInboxView();
+}
+
+function loadMoreInbox() {
+  inboxViewState.finishedLimit += 20;
+  applyInboxView();
+}
+
+function toggleInboxCard(btn) {
+  var bodyId = btn.getAttribute('aria-controls');
+  var body = bodyId ? document.getElementById(bodyId) : null;
+  var card = btn.closest ? btn.closest('article.inbox-card') : null;
+  if (!body || !card) return;
+
+  var collapsing = !body.hidden;
+  var beforeTop = collapsing ? btn.getBoundingClientRect().top : 0;
+
+  body.hidden = collapsing;
+  card.classList.toggle('is-collapsed', collapsing);
+  btn.setAttribute('aria-expanded', collapsing ? 'false' : 'true');
+  btn.textContent = collapsing ? '展开详情' : '收起详情';
+
+  if (collapsing) {
+    var afterTop = btn.getBoundingClientRect().top;
+    window.scrollBy(0, afterTop - beforeTop);
+  }
+}
 function resolveCard(id, btn) {
   const reason = prompt('写一句处理结果', '已处理');
   if (reason) act(id, 'resolve', { reason }, btn);
@@ -1690,28 +1882,6 @@ async function resolveAllNotices(ids) {
     document.body.classList.remove('is-busy');
     if (btn) { btn.disabled = false; btn.textContent = '全部已处理'; }
   }
-}
-function filterInbox(status) {
-  let shown = 0;
-  const items = document.querySelectorAll('[data-inbox-status]');
-  items.forEach(el => {
-    const show = status === 'all' || el.dataset.inboxStatus === status;
-    el.hidden = !show;
-    if (show) shown++;
-  });
-  document.querySelectorAll('[data-inbox-filter]').forEach(btn => {
-    const active = btn.dataset.inboxFilter === status;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-pressed', String(active));
-  });
-  const note = document.getElementById('inbox-filter-note');
-  if (note) {
-    note.textContent = status === 'all'
-      ? '显示全部 ' + items.length + ' 件，点上面的标签按状态筛选'
-      : '显示 ' + shown + ' / ' + items.length + ' 件，点「全部」看所有状态';
-  }
-  const empty = document.getElementById('inbox-filter-empty');
-  if (empty) empty.hidden = shown !== 0;
 }
 document.querySelectorAll('[data-inbox-filter]').forEach(btn => {
   btn.addEventListener('click', () => filterInbox(btn.dataset.inboxFilter));
