@@ -860,37 +860,6 @@
           "ax3600.banip.ban"
         ]
       }
-    },
-    {
-      "name": "一加11隧道巡视",
-      "when": {
-        "cron": "*/5 * * * *"
-      },
-      "to": "phone-tunnel-watch",
-      "cwd": "/home/ubuntu/.agent-autoloop/work/phone-tunnel-watch",
-      "group": "phone-tunnel-watch",
-      "tell": "needed",
-      "emits": {
-        "source": "phone-tunnel-watch",
-        "types": [
-          "phone.tunnel.down",
-          "phone.tunnel.up"
-        ]
-      }
-    },
-    {
-      "name": "一加11隧道告警",
-      "to": "phone-tunnel-notify",
-      "cwd": "/home/ubuntu/.agent-autoloop/work/phone-tunnel-watch",
-      "group": "phone-tunnel-notice",
-      "tell": "always",
-      "when": {
-        "source": "phone-tunnel-watch",
-        "types": [
-          "phone.tunnel.down",
-          "phone.tunnel.up"
-        ]
-      }
     }
   ],
   "elsewhere": [
