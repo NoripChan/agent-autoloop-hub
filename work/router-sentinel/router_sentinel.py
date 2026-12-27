@@ -22,8 +22,13 @@ KEYWORD = re.compile(r"error|failed|failure|denied|panic|segfault|out of memory|
 # PPOC/mald MQTT false alarms on 12-16; all three services also disabled
 # on R2D). HARD hits below always alarm, even from a noise component,
 # so this filter can never swallow a real fault.
+# 2026-12-27: sysapihttpd intentionally left stopped by owner and its
+# daily 03:00 restart cron removed; only its two exact TaskMonitor
+# stop-failure lines are noise, other TaskMonitor failures still hit.
 NOISE = re.compile(r"datacenter|callMiServer|STUN test failed|stun\.miwifi\.com|"
-                   r"uaq-agent|PPOC/mald|messagingagent|PPOC/tunnelserver|filetunnel", re.I)
+                   r"uaq-agent|PPOC/mald|messagingagent|PPOC/tunnelserver|filetunnel|"
+                   r"TaskMonitorServer return failed\s*!|"
+                   r"TaskmonitorTool cmd\(sysapihttpd\s+stop\) return failed", re.I)
 HARD = re.compile(r"authentication failure|USB disconnect|read-only|"
                   r"Remounting filesystem read-only|critical target error|i/o error|"
                   r"panic|segfault|out of memory|no space left", re.I)
