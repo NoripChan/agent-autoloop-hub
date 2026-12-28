@@ -106,7 +106,6 @@ PATROL_SITE_NAMES = {"diaper": "纸尿裤站", "shoe": "鞋材站"}
 AX3600_ALERT_LABELS = {
     "stale": "日志停更或缺失",
     "password-login": "检测到密码登录成功",
-    "pubkey-failure": "公钥认证失败集中出现",
     "fw-drop-surge": "WAN 入站丢包激增",
 }
 
@@ -161,16 +160,16 @@ def patrol_task(ev):
         return (f"patrol-backup-{subject}-{seed}"[:120] if seed else new_id(),
                 title, body, source)
     if etype == "ax3600.log.alert" and source == "ax3600-log-watch":
-        # 2026-12-28 用户明确 auth-failure 不发卡不派单（banIP 自动封禁），
-        # 防御旧事件重放，与 test 同等忽略。
-        if subject in ("test", "auth-failure"):
+        # 2026-12-28 用户明确 auth-failure 与 pubkey-failure 均不发卡
+        # 不派单（banIP 自动封禁、封禁通知保留），防御旧事件重放。
+        if subject in ("test", "auth-failure", "pubkey-failure"):
             return None
         label = AX3600_ALERT_LABELS.get(subject) or summary or subject or "日志异常"
         title = f"AX3600 日志告警排查：{label}"
         extra = (
             "AX3600 专属只读核查指引："
             "先看中台机上 /var/log/ax3600/ax3600.log 对应时段原始行核对来源与时间；"
-            "密码登录/公钥认证失败要核来源是否家人设备或三台 Muse；"
+            "密码登录成功要核来源是否家人设备或三台 Muse；"
             "网关只经 Tailscale 内网只读查看；"
             "不改路由器防火墙/sshd/端口配置。"
         )
