@@ -201,7 +201,6 @@ class MuseInboxDecisionTest(unittest.TestCase):
         cases = [
             ("stale", "日志停更或缺失"),
             ("password-login", "检测到密码登录成功"),
-            ("pubkey-failure", "公钥认证失败集中出现"),
             ("fw-drop-surge", "WAN 入站丢包激增"),
         ]
         for subject, label in cases:
@@ -258,6 +257,8 @@ class MuseInboxDecisionTest(unittest.TestCase):
             ("evt-ax3600-bad-src", "someone-else", "auth-failure"),
             # 2026-12-28 用户明确 auth-failure 不发卡不派单，正确 source 也不入队。
             ("evt-ax3600-auth-failure", "ax3600-log-watch", "auth-failure"),
+            # 同日用户选定 pubkey-failure 也停，banIP 封禁通知保留。
+            ("evt-ax3600-pubkey-failure", "ax3600-log-watch", "pubkey-failure"),
         ]
         for event_id, source, subject in ignored_cases:
             with self.subTest(source=source, subject=subject):

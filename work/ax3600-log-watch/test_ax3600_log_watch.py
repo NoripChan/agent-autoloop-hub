@@ -152,6 +152,64 @@ class Ax3600LogWatchTest(unittest.TestCase):
         self.assertNotIn("认证失败", payload["notice"][0]["title"])
         self.assertNotIn("auth-failure", payload["notice"][0]["text"])
 
+    def test_pubkey_failure_is_silent(self):
+        # 2026-12-28 用户选定：公钥认证失败卡也停掉，banIP 封禁通知保留。
+        now_ts = 1_760_000_000
+        self._write_log("start\n", mtime=now_ts)
+        self._run(now_ts)
+
+        now_ts2 = now_ts + 60
+        lines = "".join(
+            f"Failed publickey for user{i} from 203.0.113.7 port 22 ssh2\n"
+            for i in range(15)
+        )
+        self._write_log(lines, mtime=now_ts2, mode="a")
+        code, out = self._run(now_ts2)
+        self.assertEqual(code, 0)
+        self.assertIsNone(_extract_autoloop_payload(out))
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["offset"], self.log_path.stat().st_size)
+
+    def test_banip_and_pubkey_failure_same_round(self):
+        now_ts = 1_760_000_000
+        self._write_log("boot ok\n", mtime=now_ts)
+        self._run(now_ts)
+
+        t1 = now_ts + 60
+        lines = "".join(
+            f"Failed publickey for user{i} from 35.212.152.115 port 22 ssh2\n"
+            for i in range(10)
+        ) + (
+            "Dec 28 11:01:20 ax3600 ax3600: banIP-2.0.1-r2[29146]: "
+            "add IP '35.212.152.115' (cnt: 5, expiry: 6h) to blocklist.v4 Set\n"
+        )
+        self._write_log(lines, mtime=t1, mode="a")
+        code, out = self._run(t1)
+        self.assertEqual(code, 0)
+        payload = _extract_autoloop_payload(out)
+        self.assertIsNotNone(payload)
+        self.assertEqual([e["type"] for e in payload["events"]], ["ax3600.banip.ban"])
+        self.assertNotIn("notice", payload)
+
+    def test_pubkey_failure_and_password_login_same_round(self):
+        now_ts = 1_760_000_000
+        self._write_log("start\n", mtime=now_ts)
+        self._run(now_ts)
+
+        now_ts2 = now_ts + 60
+        lines = "".join(
+            f"Failed publickey for user{i} from 203.0.113.7 port 22 ssh2\n"
+            for i in range(10)
+        ) + "Accepted password for root\n"
+        self._write_log(lines, mtime=now_ts2, mode="a")
+        code, out = self._run(now_ts2)
+        self.assertEqual(code, 0)
+        payload = _extract_autoloop_payload(out)
+        self.assertIsNotNone(payload)
+        self.assertEqual([e["subject"] for e in payload["events"]], ["password-login"])
+        self.assertNotIn("公钥", payload["notice"][0]["title"])
+        self.assertNotIn("pubkey-failure", payload["notice"][0]["text"])
+
     def test_cooldown_suppresses_repeat_but_advances_offset(self):
         now_ts = 1_760_000_000
         self._write_log("init\n", mtime=now_ts)
