@@ -22,11 +22,8 @@ BANIP_EVENT_TYPE = "ax3600.banip.ban"
 BANIP_SUBJECT = "banip-ban"
 BANIP_MAX_DETAIL_ITEMS = 20
 
-AUTH_FAILURE_PATTERNS = (
-    "Failed password",
-    "Invalid user",
-    "authentication failure",
-)
+# 2026-12-28 用户明确：auth-failure（认证失败集中）不发卡、不派单，
+# 路由器 banIP 已自动封禁，勿恢复该告警通路。
 PASSWORD_LOGIN_PATTERNS = (
     "Accepted password",
     "Accepted keyboard-interactive",
@@ -40,7 +37,6 @@ BANIP_ADD_RE = re.compile(
 BANIP_CNT_RE = re.compile(r"\bcnt:\s*(\d+)")
 BANIP_EXPIRY_RE = re.compile(r"\bexpiry:\s*([^,)\s]+)")
 
-AUTH_FAILURE_THRESHOLD = 3
 PUBKEY_FAILURE_THRESHOLD = 10
 # 实测路由器防火墙丢弃日志限速 10 条/分钟，5 分钟日常公网扫描饱和约 49-52 条；
 # 阈值须远高于饱和值才不会被日常扫描误触发。100 相当于 20 条/分钟，当前限速下实际不会触发，
@@ -50,7 +46,6 @@ FW_DROP_THRESHOLD = 100
 ALERT_LABELS = {
     "stale": "日志停更或缺失",
     "password-login": "检测到密码登录成功",
-    "auth-failure": "认证失败集中出现",
     "pubkey-failure": "公钥认证失败集中出现",
     "fw-drop-surge": "WAN 入站丢包激增",
     "test": "测试告警回执",
@@ -116,15 +111,12 @@ def _is_in_cooldown(last_alerts: Dict[str, Any], kind: str, now_ts: float) -> bo
 def _scan_lines(lines: Sequence[str]) -> Dict[str, int]:
     counts = {
         "password-login": 0,
-        "auth-failure": 0,
         "pubkey-failure": 0,
         "fw-drop-surge": 0,
     }
     for line in lines:
         if any(p in line for p in PASSWORD_LOGIN_PATTERNS):
             counts["password-login"] += 1
-        if any(p in line for p in AUTH_FAILURE_PATTERNS):
-            counts["auth-failure"] += 1
         if PUBKEY_FAILURE_PATTERN in line:
             counts["pubkey-failure"] += 1
         if FW_DROP_PATTERN in line:
@@ -301,12 +293,6 @@ def evaluate_alerts(
                     "password-login",
                     f"检测到密码登录成功 {counts['password-login']} 次",
                     f"新增日志中命中密码登录成功事件 {counts['password-login']} 次。",
-                ))
-            if counts["auth-failure"] >= AUTH_FAILURE_THRESHOLD:
-                triggered.append((
-                    "auth-failure",
-                    f"认证失败 {counts['auth-failure']} 次",
-                    f"新增日志中认证失败合计 {counts['auth-failure']} 次（阈值 {AUTH_FAILURE_THRESHOLD} 次）。",
                 ))
             if counts["pubkey-failure"] >= PUBKEY_FAILURE_THRESHOLD:
                 triggered.append((
