@@ -103,32 +103,54 @@ class Ax3600LogWatchTest(unittest.TestCase):
         self.assertNotIn(raw_line.strip(), notice_text)
         self.assertIn("已派 Muse 排查（投递箱，任一 Muse 领取）", notice_text)
 
-    def test_auth_failure_threshold(self):
+    def test_auth_failure_is_silent(self):
+        # 2026-12-28 用户明确：auth-failure 不发卡不派单，banIP 自动封禁。
         now_ts = 1_760_000_000
         self._write_log("start\n", mtime=now_ts)
         self._run(now_ts)
 
         now_ts2 = now_ts + 60
         self._write_log(
-            "Failed password for a\nInvalid user b\n",
+            "Failed password for a\n"
+            "Invalid user b\n"
+            "authentication failure\n"
+            "Failed password for c\n"
+            "Invalid user d\n"
+            "authentication failure\n"
+            "Failed password for e\n"
+            "Invalid user f\n"
+            "authentication failure\n"
+            "Failed password for g\n",
             mtime=now_ts2,
             mode="a",
         )
-        code1, out1 = self._run(now_ts2)
-        self.assertEqual(code1, 0)
-        self.assertIsNone(_extract_autoloop_payload(out1))
+        code, out = self._run(now_ts2)
+        self.assertEqual(code, 0)
+        self.assertIsNone(_extract_autoloop_payload(out))
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["offset"], self.log_path.stat().st_size)
 
-        now_ts3 = now_ts + 120
+    def test_auth_failure_and_password_login_same_round(self):
+        now_ts = 1_760_000_000
+        self._write_log("start\n", mtime=now_ts)
+        self._run(now_ts)
+
+        now_ts2 = now_ts + 60
         self._write_log(
-            "Failed password for a\nInvalid user b\nauthentication failure\n",
-            mtime=now_ts3,
+            "Failed password for a\n"
+            "Invalid user b\n"
+            "authentication failure\n"
+            "Accepted password for root\n",
+            mtime=now_ts2,
             mode="a",
         )
-        code2, out2 = self._run(now_ts3)
-        self.assertEqual(code2, 0)
-        payload = _extract_autoloop_payload(out2)
+        code, out = self._run(now_ts2)
+        self.assertEqual(code, 0)
+        payload = _extract_autoloop_payload(out)
         self.assertIsNotNone(payload)
-        self.assertEqual([e["subject"] for e in payload["events"]], ["auth-failure"])
+        self.assertEqual([e["subject"] for e in payload["events"]], ["password-login"])
+        self.assertNotIn("认证失败", payload["notice"][0]["title"])
+        self.assertNotIn("auth-failure", payload["notice"][0]["text"])
 
     def test_cooldown_suppresses_repeat_but_advances_offset(self):
         now_ts = 1_760_000_000
@@ -311,12 +333,8 @@ class Ax3600LogWatchTest(unittest.TestCase):
         payload = _extract_autoloop_payload(out)
         self.assertIsNotNone(payload)
         types = [e["type"] for e in payload["events"]]
-        self.assertIn("ax3600.log.alert", types)
-        self.assertIn("ax3600.banip.ban", types)
-        self.assertIn("notice", payload)
-        notice_text = payload["notice"][0]["text"]
-        self.assertIn("auth-failure", notice_text)
-        self.assertNotIn("banip-ban", notice_text)
+        self.assertEqual(types, ["ax3600.banip.ban"])
+        self.assertNotIn("notice", payload)
 
     def test_banip_second_round_no_new_lines_no_repeat(self):
         now_ts = 1_760_000_000
