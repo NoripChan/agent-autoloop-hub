@@ -244,8 +244,11 @@
       "use": "command",
       "worker": "macmini",
       "command": [
+        "/usr/bin/env",
+        "CODEX_HOME=/Users/noripchan/.codex-lean",
         "/Users/noripchan/.local/bin/codex",
         "exec",
+        "--ephemeral",
         "--skip-git-repo-check",
         "{prompt}"
       ],
