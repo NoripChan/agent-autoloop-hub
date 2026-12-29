@@ -542,6 +542,7 @@ def check_router(key, r, st, env):
 
 PROBE_RETEST_DELAY = 15   # seconds between first hit and each retest
 PROBE_RETESTS = 2         # retests after a first hit; any retest hit confirms
+BANNER_RETRY_DELAY = 1    # seconds before retrying an empty banner
 
 def probe_port(ip, port, timeout=4):
     """TCP connect + grab service banner. Returns (open, banner)."""
@@ -567,6 +568,9 @@ def confirm_open_ports(ip, ports=(22, 21)):
 
     Returns (confirmed, transient): lists of (port, banner). Transient =
     connected once but closed on every retest (momentary NAT/UPnP blip).
+    A confirmed port with an empty banner gets one extra banner probe
+    before it is judged (2026-12-29: Mac sshd banner read timed out on
+    both probes, empty banner broke the allowlist match -> false alarm).
     """
     confirmed, transient = [], []
     for port in ports:
@@ -581,6 +585,11 @@ def confirm_open_ports(ip, ports=(22, 21)):
                 hit = True
                 banner = banner2 or banner
                 break
+        if hit and not banner:
+            time.sleep(BANNER_RETRY_DELAY)
+            again, banner2 = probe_port(ip, port)
+            if again:
+                banner = banner2
         (confirmed if hit else transient).append((port, banner))
     return confirmed, transient
 
