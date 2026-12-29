@@ -350,4 +350,68 @@ try:
 finally:
     sentinel.ssh_run = _orig_ssh_run
 
+# Empty-banner reread (Dot-written 2026-12-29, adapted to this file's
+# importlib-loaded `sentinel` module): a confirmed port whose banner
+# reads empty gets one extra probe before judging; still-empty,
+# dropbear, or port 21 must still alarm. No real network or waiting.
+from unittest.mock import patch, call
+
+SSH = "SSH-2.0-OpenSSH_9.6"
+DROPBEAR = "SSH-2.0-dropbear_2024.85"
+RETEST = sentinel.PROBE_RETEST_DELAY
+RETRY = sentinel.BANNER_RETRY_DELAY
+
+
+def check_banner_retry(port, replies, expected_banner, allowed, sleeps):
+    with patch.object(sentinel, "probe_port", side_effect=replies) as probe, \
+            patch.object(sentinel.time, "sleep") as sleep:
+        confirmed, transient = sentinel.confirm_open_ports("192.0.2.1", ports=(port,))
+    assert confirmed == [(port, expected_banner)], confirmed
+    assert transient == [], transient
+    assert sentinel.public_ports_allowed(confirmed) is allowed
+    assert probe.call_count == len(replies)
+    assert probe.call_args_list == [call("192.0.2.1", port)] * len(replies)
+    assert [args[0] for args, kwargs in sleep.call_args_list] == sleeps
+
+
+# 1. Empty banner recovered by the extra read.
+check_banner_retry(22, [(True, ""), (True, ""), (True, SSH)], SSH, True, [RETEST, RETRY])
+# 2. Extra read still empty; must alert.
+check_banner_retry(22, [(True, ""), (True, ""), (True, "")], "", False, [RETEST, RETRY])
+# 3. Normal banner; no extra probe or sleep.
+check_banner_retry(22, [(True, SSH), (True, SSH)], SSH, True, [RETEST])
+# 4. First banner valid, retest empty; retain original.
+check_banner_retry(22, [(True, SSH), (True, "")], SSH, True, [RETEST])
+# 5. Extra read reveals dropbear; must alert.
+check_banner_retry(2222, [(True, ""), (True, ""), (True, DROPBEAR)], DROPBEAR, False, [RETEST, RETRY])
+# 6. Port 21 is forbidden even with an OpenSSH banner.
+check_banner_retry(21, [(True, ""), (True, ""), (True, SSH)], SSH, False, [RETEST, RETRY])
+# 7. Extra connection fails; keep confirmed empty and alert.
+check_banner_retry(22, [(True, ""), (True, ""), (False, "")], "", False, [RETEST, RETRY])
+
+# 8. Reproduce the 2026-12-29 three-port incident.
+replies = [
+    (True, ""), (True, ""), (True, SSH),   # 22: retry recovers banner
+    (True, ""), (False, ""), (False, ""),  # 21: transient
+    (True, SSH), (True, SSH),              # 2222
+]
+with patch.object(sentinel, "probe_port", side_effect=replies) as probe, \
+        patch.object(sentinel.time, "sleep") as sleep:
+    confirmed, transient = sentinel.confirm_open_ports("192.0.2.1", ports=(22, 21, 2222))
+assert confirmed == [(22, SSH), (2222, SSH)], confirmed
+assert transient == [(21, "")], transient
+assert sentinel.public_ports_allowed(confirmed)
+assert probe.call_count == len(replies)
+assert [args[0] for args, kwargs in sleep.call_args_list] == [RETEST, RETRY, RETEST, RETEST, RETEST]
+
+# 9. Closed port: no retest or banner retry.
+with patch.object(sentinel, "probe_port", return_value=(False, "")) as probe, \
+        patch.object(sentinel.time, "sleep") as sleep:
+    confirmed, transient = sentinel.confirm_open_ports("192.0.2.1", ports=(22,))
+assert confirmed == [] and transient == []
+assert not sentinel.public_ports_allowed(confirmed)
+assert probe.call_count == 1
+sleep.assert_not_called()
+
+print("banner retry tests OK")
 print("fail2ban removal tests OK")
