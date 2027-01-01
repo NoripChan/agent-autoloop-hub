@@ -17,12 +17,16 @@ test("panel P0", { timeout: 50000 }, async t => {
   fs.writeFileSync(inbox, JSON.stringify({ tasks }));
 
   const calls = [];
+  let stateDelayMs = 0;
   const cards = Array.from({ length: 12 }, (_, id) => ({ id, kind: id === 2 ? "decision" : "notice" }));
   const hub = http.createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     calls.push({ path: req.url, body: raw && JSON.parse(raw) });
-    if (req.url === "/v1/state") return res.end(JSON.stringify({ cards }));
+    if (req.url === "/v1/state") {
+      if (stateDelayMs) await new Promise(resolve => setTimeout(resolve, stateDelayMs));
+      return res.end(JSON.stringify({ cards }));
+    }
     if (req.url === "/v1/cards/91/answer") return res.writeHead(500).end("private detail");
     if (req.url === "/v1/cards/92/answer") return res.writeHead(307, { location: "/redirected" }).end();
     if (req.url === "/v1/cards/93/answer" || /^\/v1\/cards\/([4-9]|10|11)\/resolve$/.test(req.url)) {
@@ -144,18 +148,25 @@ test("panel P0", { timeout: 50000 }, async t => {
     assert.ok(!calls.some(c => c.path === "/redirected"));
   });
 
-  await t.test("5s upstream timeout and 30s batch deadline", async () => {
+  await t.test("6s state reads succeed, writes time out at 5s, batch ends at 30s", async t => {
+    stateDelayMs = 6000;
+    t.after(() => { stateDelayMs = 0; });
     const start = Date.now();
     const [result] = await Promise.all([
       post(batch, { ids: [1, 4, 5, 6, 7, 8, 9, 10, 11] }, 200),
+      fetch("http://127.0.0.1:" + port + "/").then(async res => {
+        assert.equal(res.status, 200);
+        await res.text();
+      }),
       post("/api/cards/93/answer", { choice: 1 }, 502).then(() => {
         assert.ok(Math.abs(Date.now() - start - 5000) < 1500);
       })
     ]);
     assert.ok(Math.abs(Date.now() - start - 30000) < 1500);
     assert.deepEqual(result.resolved, [1]);
-    assert.equal(result.failed.length, 5);
-    assert.equal(result.unprocessed, 3);
-    assert.ok(!calls.some(c => c.path === "/v1/cards/10/resolve"));
+    // 读状态耗时 6 秒，剩余 24 秒只够 4 次完整的写超时。
+    assert.equal(result.failed.length, 4);
+    assert.equal(result.unprocessed, 4);
+    assert.ok(!calls.some(c => c.path === "/v1/cards/9/resolve"));
   });
 });
