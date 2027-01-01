@@ -11,16 +11,100 @@ const DB_FILE = process.env.HUB_PANEL_DB_FILE || "/home/ubuntu/.agent-autoloop/h
 
 const owner = () => JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")).owner;
 
+class PanelError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 async function hub(path, opts = {}) {
-  const r = await fetch(HUB + path, {
-    ...opts,
-    headers: { authorization: "Bearer " + owner(), "content-type": "application/json" }
-  });
-  const t = await r.text();
-  let j;
-  try { j = JSON.parse(t); } catch { j = { error: t }; }
-  if (!r.ok) throw new Error(j.error || ("hub " + r.status));
-  return j;
+  const timeout = AbortSignal.timeout(5000);
+  try {
+    const r = await fetch(HUB + path, {
+      ...opts,
+      signal: opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout,
+      redirect: "error",
+      headers: { authorization: "Bearer " + owner(), "content-type": "application/json" }
+    });
+    if (!r.ok) {
+      await r.body?.cancel();
+      throw new Error("hub " + r.status);
+    }
+    return await r.json();
+  } catch (e) {
+    console.error("[panel] hub", path, e.message);
+    throw new PanelError(502, "中台请求失败");
+  }
+}
+
+const PANEL_DOMAINS = ["panel.noripchan.dpdns.org", "panel.noripchan.cv"];
+const WRITE_HOSTS = new Set([...PANEL_DOMAINS, "127.0.0.1", "localhost"]);
+const BODY_LIMIT = 16 * 1024;
+
+async function readWriteBody(req) {
+  const headers = req.headersDistinct;
+  const host = /^([^:]+)(?::([0-9]{1,5}))?$/.exec(req.headers.host || "");
+  if (headers.host?.length !== 1 || !host || !WRITE_HOSTS.has(host[1].toLowerCase()) || Number(host[2]) > 65535)
+    throw new PanelError(403, "Forbidden");
+  if (headers.origin && (headers.origin.length !== 1 || !PANEL_DOMAINS.some(d => req.headers.origin === "https://" + d)))
+    throw new PanelError(403, "Forbidden");
+  if (headers["content-type"]?.length !== 1 ||
+      !/^application\/json(?:\s*;\s*charset\s*=\s*(?:[\w.-]+|"[\w.-]+"))?$/i.test(req.headers["content-type"]))
+    throw new PanelError(415, "Expected application/json");
+
+  const chunks = [];
+  let size = 0;
+  if (Number(req.headers["content-length"]) > BODY_LIMIT) throw new PanelError(413, "Payload too large");
+  // 超限时保留连接以发出 413，响应后关闭，不再收集剩余数据。
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > BODY_LIMIT) throw new PanelError(413, "Payload too large");
+    chunks.push(chunk);
+  }
+  let data;
+  try {
+    data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+  } catch {
+    throw new PanelError(400, "Invalid JSON");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new PanelError(400, "Expected JSON object");
+  return data;
+}
+
+function checkedString(value, max) {
+  if (typeof value !== "string" || Array.from(value).length > max) throw new PanelError(400, "Invalid string");
+  return value;
+}
+
+function cardPayload(action, { choice, text, reason = "" }) {
+  if (action === "resolve") return { reason: checkedString(reason, 500) };
+  if (choice === undefined) return { text: checkedString(text, 4000) };
+  if (text !== undefined || !Number.isSafeInteger(choice) || choice < 0) throw new PanelError(400, "Invalid answer");
+  return { choice };
+}
+
+async function resolveAll({ ids, reason = "全部已处理" }) {
+  if (!Array.isArray(ids) || ids.length > 100) throw new PanelError(400, "Invalid ids");
+  const requested = new Set(ids.filter(id => Number.isSafeInteger(id) && id > 0));
+  const body = JSON.stringify({ reason: checkedString(reason, 500) });
+  const signal = AbortSignal.timeout(30000);
+  const s = await hub("/v1/state", { signal });
+  // 只清请求的 id 里当前仍是通知卡的，决断卡和已处理/不存在的 id 一律不动
+  const targets = (s.cards || []).filter(c => c.kind === "notice" && requested.has(Number(c.id)));
+  const resolved = [], failed = [];
+  for (const c of targets) {
+    if (signal.aborted) break;
+    try {
+      await hub(`/v1/cards/${c.id}/resolve`, { method: "POST", body, signal });
+      resolved.push(c.id);
+    } catch (e) {
+      if (signal.aborted) break;
+      failed.push({ id: c.id, error: e.message });
+    }
+  }
+  const unprocessed = targets.length - resolved.length - failed.length;
+  return { resolved, failed, total: targets.length, unprocessed };
 }
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
@@ -381,8 +465,14 @@ function parseSearchParams(params) {
   const fromMs = parseSearchBoundary(params.get("from"), false);
   const toMs = parseSearchBoundary(params.get("to"), true);
   if (fromMs !== null && toMs !== null && fromMs >= toMs) throw searchError("开始时间必须早于结束时间");
-  const limit = Math.min(100, Math.max(1, Number(params.get("limit")) || 50));
-  const offset = Math.min(2000, Math.max(0, Number(params.get("offset")) || 0));
+  function pageInteger(name, fallback, min, max) {
+    const raw = params.get(name);
+    if (raw === null) return fallback;
+    if (!/^-?\d+$/.test(raw)) throw searchError(name + " 必须是整数");
+    return Math.min(max, Math.max(min, Number(raw)));
+  }
+  const limit = pageInteger("limit", 50, 1, 100);
+  const offset = pageInteger("offset", 0, 0, 2000);
   return { q, recipient, types, fromMs, toMs, limit, offset };
 }
 
@@ -549,10 +639,12 @@ function searchHistory(params) {
   }
   items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   const total = SEARCH_TYPES.reduce((sum, t) => sum + (counts[t] || 0), 0);
+  const pageItems = items.slice(p.offset, fetchLimit);
+  const nextOffset = p.offset + pageItems.length;
   return {
     ok: true, q: p.q, recipient: p.recipient, types: p.types,
     limit: p.limit, offset: p.offset, total, counts, warning,
-    items: items.slice(p.offset, p.offset + p.limit)
+    items: pageItems, nextOffset, hasMore: pageItems.length > 0 && nextOffset < total && nextOffset <= 2000
   };
 }
 
@@ -1870,7 +1962,7 @@ async function resolveAllNotices(ids) {
       body: JSON.stringify({ ids: ids, reason: '全部已处理' })
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { alert(j.error || r.status); return; }
+    if (!r.ok && !j.failed) { alert(j.error || r.status); return; }
     if (j.failed && j.failed.length) {
       alert('已处理 ' + (j.resolved || []).length + ' 条，' + j.failed.length + ' 条失败：'
         + j.failed.map(f => '#' + f.id + ' ' + f.error).join('；'));
@@ -1980,7 +2072,7 @@ async function runSearch(append) {
       results.innerHTML = html || '<p class="empty">没有符合条件的记录，换个关键词、接收人或放宽时间段再试</p>';
     }
     searchState.shown += (j.items || []).length;
-    searchState.offset += (j.items || []).length;
+    searchState.offset = j.nextOffset;
     var c = j.counts || {};
     var parts = [];
     if (c.notice != null) parts.push('通知卡 ' + c.notice + ' 条');
@@ -1993,7 +2085,7 @@ async function runSearch(append) {
       + (parts.length ? '：' + escHtml(parts.join('，')) : '')
       + '；已显示 ' + searchState.shown + ' 条，按时间倒序</p>'
       + (j.warning ? '<p class="warn-banner">' + escHtml(j.warning) + '</p>' : '');
-    more.hidden = searchState.shown >= searchState.total;
+    more.hidden = !j.hasMore;
   } catch (err) {
     summary.innerHTML = '<p class="warn-banner">' + escHtml(err && err.message ? err.message : String(err)) + '</p>';
   } finally {
@@ -2071,32 +2163,16 @@ http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://x");
     if (req.method === "POST" && /\/api\/notices\/resolve-all$/.test(url.pathname)) {
-      let body = "";
-      for await (const ch of req) body += ch;
-      const given = JSON.parse(body || "{}");
-      const ids = new Set((Array.isArray(given.ids) ? given.ids : []).filter(id => /^\d+$/.test(String(id))).map(Number));
-      const reason = String(given.reason || "全部已处理").trim().slice(0, 200) || "全部已处理";
-      const s = await hub("/v1/state");
-      // 只清请求的 id 里当前仍是通知卡的，决断卡和已处理/不存在的 id 一律不动
-      const targets = (s.cards || []).filter(c => c.kind === "notice" && ids.has(Number(c.id)));
-      const resolved = [], failed = [];
-      for (const c of targets) {
-        try {
-          await hub(`/v1/cards/${c.id}/resolve`, { method: "POST", body: JSON.stringify({ reason }) });
-          resolved.push(c.id);
-        } catch (e) {
-          failed.push({ id: c.id, error: String(e.message || e) });
-        }
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      return res.end(JSON.stringify({ resolved, failed, total: targets.length }));
+      const result = await resolveAll(await readWriteBody(req));
+      const status = result.failed.length && !result.unprocessed ? 502 : 200;
+      if (status === 502) result.error = "中台请求失败";
+      res.writeHead(status, { "content-type": "application/json" });
+      return res.end(JSON.stringify(result));
     }
     const m = url.pathname.match(/\/api\/cards\/(\d+)\/(answer|resolve)$/);
     if (req.method === "POST" && m) {
       const t0 = Date.now();
-      let body = "";
-      for await (const ch of req) body += ch;
-      const given = JSON.parse(body || "{}");
+      const given = cardPayload(m[2], await readWriteBody(req));
       try {
         const out = await hub(`/v1/cards/${m[1]}/${m[2]}`, { method: "POST", body: JSON.stringify(given) });
         console.log(`[panel] POST /api/cards/${m[1]}/${m[2]} choice=${given.choice ?? "-"} textLen=${typeof given.text === "string" ? given.text.length : "-"} changed=${out && out.changed} ${Date.now() - t0}ms`);
@@ -2131,7 +2207,10 @@ http.createServer(async (req, res) => {
     res.writeHead(404);
     res.end("not found");
   } catch (e) {
-    res.writeHead(500, { "content-type": "application/json" });
+    if (!req.complete) res.setHeader("connection", "close");
+    res.writeHead(e instanceof PanelError ? e.statusCode : 500, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: String(e.message || e) }));
   }
-}).listen(PORT, "127.0.0.1", () => console.log("hub-panel on 127.0.0.1:" + PORT));
+}).listen(PORT, "127.0.0.1", function () {
+  console.log("hub-panel on 127.0.0.1:" + this.address().port);
+});
