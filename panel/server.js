@@ -1,4 +1,5 @@
 // Hub card panel: read state + answer/resolve via hub API (owner key read server-side, never sent to browser)
+const { createPublicKey, verify } = require("node:crypto");
 const http = require("http");
 const fs = require("fs");
 
@@ -8,6 +9,81 @@ const CONFIG_FILE = process.env.HUB_PANEL_CONFIG_FILE || "/home/ubuntu/.agent-au
 const INBOX_FILE = process.env.HUB_PANEL_INBOX_FILE || "/home/ubuntu/.agent-autoloop/work/muse-inbox/tasks.json";
 const WORKBENCH_ROOT = process.env.HUB_PANEL_WORKBENCH_ROOT || "/home/ubuntu/agent-workbench";
 const DB_FILE = process.env.HUB_PANEL_DB_FILE || "/home/ubuntu/.agent-autoloop/hub.db";
+
+const accessTeam = process.env.HUB_PANEL_ACCESS_TEAM?.trim();
+const accessIssuer = `https://${accessTeam}.cloudflareaccess.com`;
+const accessAudiences = new Set((process.env.HUB_PANEL_ACCESS_AUD || "").split(",").map(a => a.trim()).filter(Boolean));
+const accessEmail = process.env.HUB_PANEL_ACCESS_EMAIL?.trim().toLowerCase();
+const accessEnabled = Boolean(accessTeam && accessAudiences.size && accessEmail);
+const certsUrl = process.env.HUB_PANEL_ACCESS_CERTS_URL || accessIssuer + "/cdn-cgi/access/certs";
+const CLOCK_SKEW_SECONDS = 60;
+const KEY_TTL_MS = 60 * 60 * 1000;
+let accessKeys = new Map();
+let keysExpireAt = 0;
+let pendingRefresh;
+
+async function refreshAccessKeys() {
+  const response = await fetch(certsUrl, { redirect: "error", signal: AbortSignal.timeout(5000) });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("certs unavailable");
+  }
+  const { keys } = await response.json();
+  if (!Array.isArray(keys)) throw new Error("invalid certs");
+  const next = new Map();
+  for (const key of keys) {
+    if (key.kty !== "RSA" || typeof key.kid !== "string" || !key.kid ||
+        (key.alg && key.alg !== "RS256") || (key.use && key.use !== "sig")) continue;
+    next.set(key.kid, createPublicKey({ key, format: "jwk" }));
+  }
+  if (!next.size) throw new Error("no signing keys");
+  accessKeys = next;
+  keysExpireAt = Date.now() + KEY_TTL_MS;
+}
+
+async function accessKey(kid) {
+  if (!accessKeys.has(kid) || Date.now() >= keysExpireAt) {
+    // 并发请求共享一次刷新。刷新失败时只允许使用之前缓存的同一 kid。
+    pendingRefresh ??= refreshAccessKeys()
+      .catch(() => console.warn("[panel] Access certs refresh failed"))
+      .finally(() => { pendingRefresh = undefined; });
+    await pendingRefresh;
+  }
+  return accessKeys.get(kid);
+}
+
+function decodeJwtPart(part) {
+  const bytes = Buffer.from(part, "base64url");
+  if (bytes.toString("base64url") !== part) throw new Error("invalid base64url");
+  return bytes;
+}
+
+async function validAccess(req) {
+  try {
+    const assertions = req.headersDistinct["cf-access-jwt-assertion"];
+    if (assertions?.length !== 1) return false;
+    const parts = assertions[0].split(".");
+    if (parts.length !== 3 || !parts.every(p => /^[A-Za-z0-9_-]+$/.test(p))) return false;
+    const [header, payload, signature] = parts;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const { alg, kid } = JSON.parse(decoder.decode(decodeJwtPart(header)));
+    if (alg !== "RS256" || typeof kid !== "string" || !kid) return false;
+    const key = await accessKey(kid);
+    if (!key || !verify("RSA-SHA256", Buffer.from(header + "." + payload), key, decodeJwtPart(signature)))
+      return false;
+
+    const { iss, aud, exp, nbf, email } = JSON.parse(decoder.decode(decodeJwtPart(payload)));
+    const audiences = Array.isArray(aud) ? aud : [aud];
+    const now = Date.now() / 1000;
+    return iss === accessIssuer &&
+      audiences.every(a => typeof a === "string") && audiences.some(a => accessAudiences.has(a)) &&
+      Number.isFinite(exp) && exp > now - CLOCK_SKEW_SECONDS &&
+      (nbf === undefined || (Number.isFinite(nbf) && nbf <= now + CLOCK_SKEW_SECONDS)) &&
+      typeof email === "string" && email.toLowerCase() === accessEmail;
+  } catch {
+    return false;
+  }
+}
 
 const owner = () => JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")).owner;
 
@@ -2161,6 +2237,11 @@ document.getElementById('back-to-top').addEventListener('click', () => {
 
 http.createServer(async (req, res) => {
   try {
+    if (accessEnabled && !await validAccess(req)) {
+      if (!req.complete) res.setHeader("connection", "close");
+      res.writeHead(403, { "content-type": "text/plain", "cache-control": "no-store" });
+      return res.end("Forbidden");
+    }
     const url = new URL(req.url, "http://x");
     if (req.method === "POST" && /\/api\/notices\/resolve-all$/.test(url.pathname)) {
       const result = await resolveAll(await readWriteBody(req));
@@ -2212,5 +2293,5 @@ http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: String(e.message || e) }));
   }
 }).listen(PORT, "127.0.0.1", function () {
-  console.log("hub-panel on 127.0.0.1:" + this.address().port);
+  console.log("hub-panel on 127.0.0.1:" + this.address().port, "Access JWT", accessEnabled ? "enabled" : "disabled");
 });
