@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
+const { generateKeyPairSync, sign } = require("node:crypto");
 const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -7,7 +8,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 
-test("panel P0", { timeout: 50000 }, async t => {
+async function startPanel(t, accessEnv) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "panel-p0-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = path.join(dir, "config.json");
@@ -41,7 +42,10 @@ test("panel P0", { timeout: 50000 }, async t => {
   t.after(() => { hub.close(); hub.closeAllConnections(); });
   const child = spawn(process.execPath, [path.join(__dirname, "server.js")], {
     env: {
-      ...process.env, HUB_PANEL_PORT: "0", HUB_PANEL_CONFIG_FILE: config,
+      ...process.env,
+      HUB_PANEL_ACCESS_TEAM: "", HUB_PANEL_ACCESS_AUD: "", HUB_PANEL_ACCESS_EMAIL: "",
+      HUB_PANEL_ACCESS_CERTS_URL: "", ...accessEnv,
+      HUB_PANEL_PORT: "0", HUB_PANEL_CONFIG_FILE: config,
       HUB_PANEL_INBOX_FILE: inbox, HUB_PANEL_WORKBENCH_ROOT: dir,
       HUB_PANEL_DB_FILE: path.join(dir, "missing.db"),
       HUB_PANEL_HUB_URL: "http://127.0.0.1:" + hub.address().port
@@ -61,6 +65,12 @@ test("panel P0", { timeout: 50000 }, async t => {
   ]);
   child.stdout.resume();
   const port = Number(line.toString().match(/:(\d+)/)[1]);
+  assert.ok(line.toString().includes("Access JWT " + (accessEnv ? "enabled" : "disabled")));
+  return { port, calls, setDelay(ms) { stateDelayMs = ms; } };
+}
+
+test("panel P0", { timeout: 50000 }, async t => {
+  const { port, calls, setDelay } = await startPanel(t);
   const answer = "/api/cards/1/answer";
   const resolve = "/api/cards/1/resolve";
   const batch = "/api/notices/resolve-all";
@@ -149,8 +159,8 @@ test("panel P0", { timeout: 50000 }, async t => {
   });
 
   await t.test("6s state reads succeed, writes time out at 5s, batch ends at 30s", async t => {
-    stateDelayMs = 6000;
-    t.after(() => { stateDelayMs = 0; });
+    setDelay(6000);
+    t.after(() => setDelay(0));
     const start = Date.now();
     const [result] = await Promise.all([
       post(batch, { ids: [1, 4, 5, 6, 7, 8, 9, 10, 11] }, 200),
@@ -168,5 +178,94 @@ test("panel P0", { timeout: 50000 }, async t => {
     assert.equal(result.failed.length, 4);
     assert.equal(result.unprocessed, 4);
     assert.ok(!calls.some(c => c.path === "/v1/cards/9/resolve"));
+  });
+});
+
+test("panel Access JWT", { timeout: 20000 }, async t => {
+  function signingKey(kid) {
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    return { privateKey, jwk: { ...publicKey.export({ format: "jwk" }), kid, alg: "RS256" } };
+  }
+  const first = signingKey("first");
+  const rotated = signingKey("rotated");
+  let published;
+  let requests = 0;
+  const certs = http.createServer((req, res) => {
+    requests++;
+    if (!published) return res.writeHead(503).end();
+    res.end(JSON.stringify({ keys: [published.jwk] }));
+  });
+  certs.listen(0, "127.0.0.1");
+  await once(certs, "listening");
+  t.after(() => { certs.close(); certs.closeAllConnections(); });
+  const { port, calls } = await startPanel(t, {
+    HUB_PANEL_ACCESS_TEAM: "fixture",
+    HUB_PANEL_ACCESS_AUD: "app-one, app-two",
+    HUB_PANEL_ACCESS_EMAIL: "owner@example.test",
+    HUB_PANEL_ACCESS_CERTS_URL: "http://127.0.0.1:" + certs.address().port
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  const encode = data => Buffer.from(JSON.stringify(data)).toString("base64url");
+  function token(claims = {}, header = {}, key = first) {
+    const prefix = encode({ alg: "RS256", kid: key.jwk.kid, ...header });
+    const payload = encode({
+      iss: "https://fixture.cloudflareaccess.com", aud: ["other", "app-two"],
+      exp: now + 600, email: "Owner@example.test", ...claims
+    });
+    const input = prefix + "." + payload;
+    return input + "." + sign("RSA-SHA256", Buffer.from(input), key.privateKey).toString("base64url");
+  }
+  async function check(jwt, status = 403, path = "/", method = "GET") {
+    const headers = jwt === undefined ? {} : { "Cf-Access-Jwt-Assertion": jwt };
+    const res = await new Promise((resolve, reject) => {
+      http.request({ host: "127.0.0.1", port, path, method, headers }, resolve).on("error", reject).end();
+    });
+    let body = "";
+    for await (const chunk of res) body += chunk;
+    assert.equal(res.statusCode, status);
+    if (status === 403) assert.equal(body, "Forbidden");
+  }
+  const valid = token();
+  await t.test("all routes require exactly one assertion", async () => {
+    await check();
+    await check(undefined, 403, "/api/search");
+    await check(undefined, 403, "/api/cards/1/answer", "POST");
+    await check([valid, valid]);
+    await check(valid + "," + valid);
+    await check("bad.jwt");
+    await check(token({}, { alg: "none" }));
+    assert.equal(requests, 0);
+    assert.equal(calls.length, 0);
+  });
+  await t.test("cold outage fails closed, then valid assertions use cached keys", async () => {
+    await check(valid);
+    published = first;
+    await check(valid, 200);
+    await check(token({ aud: "app-one", nbf: now + 30, exp: now - 30 }), 200);
+    assert.equal(requests, 2);
+  });
+  await t.test("reject tampered signature, wrong claims and invalid dates", async () => {
+    const parts = valid.split(".");
+    parts[2] = (parts[2][0] === "A" ? "B" : "A") + parts[2].slice(1);
+    await check(parts.join("."));
+    for (const claims of [
+      { exp: now - 120 }, { exp: undefined }, { exp: String(now + 600) },
+      { nbf: now + 120 }, { nbf: null }, { aud: "other" },
+      { email: "other@example.test" }, { iss: "https://other.cloudflareaccess.com" }
+    ]) await check(token(claims));
+    assert.equal(requests, 2);
+  });
+  await t.test("refresh once on unknown kid, retain cache on failure, replace on rotation", async () => {
+    const next = token({}, {}, rotated);
+    published = undefined;
+    await check(next);
+    await check(valid, 200);
+    assert.equal(requests, 3);
+    published = rotated;
+    await check(next, 200);
+    assert.equal(requests, 4);
+    await check(valid);
+    assert.equal(requests, 5);
   });
 });
