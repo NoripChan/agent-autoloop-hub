@@ -107,13 +107,19 @@ def parse_listener_pid(ss_output, port):
 
 
 def listener_pid(port):
-    try:
-        out = subprocess.run(
-            ["ss", "-tlnp"], capture_output=True, text=True, timeout=10
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return parse_listener_pid(out, port)
+    # sshd 会话进程清了 dumpable，普通 ss 看不到它的 pid（2027-01-01
+    # 模拟实测），必须 sudo ss；ubuntu 有免密 sudo。无 sudo 时回退普通 ss。
+    for cmd in (["sudo", "-n", "ss", "-tlnp"], ["ss", "-tlnp"]):
+        try:
+            out = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=10
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        pid = parse_listener_pid(out, port)
+        if pid is not None:
+            return pid
+    return None
 
 
 _MONTHS = {m: i + 1 for i, m in enumerate(
