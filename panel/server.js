@@ -18,8 +18,8 @@ class PanelError extends Error {
   }
 }
 
-async function hub(path, opts = {}) {
-  const timeout = AbortSignal.timeout(5000);
+async function hub(path, { timeoutMs = 5000, ...opts } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs);
   try {
     const r = await fetch(HUB + path, {
       ...opts,
@@ -89,7 +89,7 @@ async function resolveAll({ ids, reason = "全部已处理" }) {
   const requested = new Set(ids.filter(id => Number.isSafeInteger(id) && id > 0));
   const body = JSON.stringify({ reason: checkedString(reason, 500) });
   const signal = AbortSignal.timeout(30000);
-  const s = await hub("/v1/state", { signal });
+  const s = await hub("/v1/state", { signal, timeoutMs: 15000 });
   // 只清请求的 id 里当前仍是通知卡的，决断卡和已处理/不存在的 id 一律不动
   const targets = (s.cards || []).filter(c => c.kind === "notice" && requested.has(Number(c.id)));
   const resolved = [], failed = [];
@@ -677,7 +677,7 @@ function searchRecipients() {
 
 
 async function page() {
-  const s = await hub("/v1/state");
+  const s = await hub("/v1/state", { timeoutMs: 15000 });
   const open = s.cards || [];
   const decisions = open.filter(c => c.kind !== "notice");
   const notices = open.filter(c => c.kind === "notice");
